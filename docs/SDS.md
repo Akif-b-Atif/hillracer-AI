@@ -1,6 +1,6 @@
 # Hill Flip Racer: Software Design Specification
 
-**Version:** 1.1 · **Status:** Approved, M0 complete · **Platform:** Python 3.11+ · **Physics:** Pymunk (Chipmunk2D) · **Viewer:** Pygame
+**Version:** 1.4 · **Status:** Approved, M3 complete · **Platform:** Python 3.11+ · **Physics:** Pymunk (Chipmunk2D) · **Viewer:** Pygame
 
 ---
 
@@ -53,10 +53,12 @@ hillflip/
     observation.py  # observation vector builder
     rewards.py      # selectable reward modes
   viewer/
-    app.py          # Pygame window, camera, input
-    render.py       # terrain, car, particles
+    terrain_view.py # color-coded terrain debug viewer + headless screenshots (M1)
+    app.py          # Pygame window, camera, input for the car game
+    render.py       # car, particles, shared drawing helpers
     hud.py          # fuel gauge, score, trick popups, landing grade
   tools/
+    view_terrain.py      # terrain viewer CLI (interactive or --screenshot)
     play.py              # human play
     watch.py             # watch trained agent or replay
     train.py             # RL training script (later milestone)
@@ -68,7 +70,7 @@ tests/
 
 ### 2.3 Determinism requirements
 - Fixed timestep: **dt = 1/60 s**, with a fixed number of solver iterations. No variable time steps in the sim.
-- All randomness comes from a single seeded `numpy.random.Generator` (terrain, barrels). Nothing depends on wall-clock time.
+- All randomness is derived from the run seed. The `World` owns one seeded `numpy.random.Generator` (spawn jitter, barrels). Terrain does **not** touch it: base hills use a stateless integer hash of `(seed, octave, lattice index)` and features use counter-based per-chunk streams `default_rng([seed, chunk])`, so terrain is random-access and independent of query order. Nothing depends on wall-clock time.
 - A run is fully reproducible from `(config, seed, action sequence)`. Replays store exactly this.
 - Rendering never mutates sim state. The viewer may run at any frame rate and interpolates.
 
@@ -76,7 +78,7 @@ tests/
 
 ## 3. Physics Model
 
-Units are SI (metres, seconds, kilograms). The viewer scales 1 m = 40 px by default.
+Units are SI (metres, seconds, kilograms). The viewer scales 1 m = 56 px by default and zooms out with speed and height.
 
 ### 3.1 Car (rigid body with suspension)
 
@@ -85,7 +87,9 @@ Units are SI (metres, seconds, kilograms). The viewer scales 1 m = 40 px by defa
 | Chassis | One body, about 2.6 m × 0.7 m, mass 120 kg. Includes distinct collision shapes for **hood**, **roof** and **rear** (the "fatal" zones) |
 | Wheels | 2 circles, r = 0.4 m, mass 15 kg each, high friction |
 | Suspension | Damped spring (groove joint + spring) per wheel; stiffness and damping are tunable |
-| Drive | Motor torque on both wheels toward a target speed set by fuel (see 4.4) |
+| Drive | Per-wheel motor torque toward a target speed set by fuel, applied only to wheels that are touching the ground (see 4.4) |
+
+**Implementation notes (M2).** The hull is three polygons (hood, roof/cabin, rear) on one chassis body (mass and moment set explicitly). Each wheel hangs on a groove joint plus a damped spring (stiffness 9000, damping 600, 0.3 m travel, rest length 65% of travel). All car shapes share one collision group, so the car never collides with itself. Terrain collision segments are shifted down by their radius so the collision surface equals `h(x)`, and `collision_slop` is 0.02 m so resting contact stays tight. Contacts are read from Pymunk arbiters after each step, and the car exposes per-wheel ground contact plus which hull zone (if any) touched terrain.
 
 Collision categories: `WHEEL`, `BODY` and `TERRAIN`. `WHEEL`-terrain contact is safe. Any `BODY`-terrain contact above the penetration/impulse threshold is fatal (see 7).
 
@@ -95,15 +99,28 @@ Gravity is about 12 m/s² (slightly arcade-heavy, tunable). There is small linea
 **Implementation note (found in M0):** Pymunk's `space.damping` also damps angular velocity, so it must not be used for air drag. `space.damping` is fixed at 1.0 and linear drag is applied manually to body velocity each step. A test asserts that free-spin angular velocity is conserved while airborne.
 
 ### 3.3 Terrain
-The terrain is a 1D heightfield `h(x)` rendered and simulated as a polyline of static `Segment` shapes at 0.5 m resolution.
+The terrain is a 1D heightfield `h(x)`, simulated as a polyline of static `Segment` shapes at 0.5 m resolution (`TerrainCollider` streams 1 chunk behind and 3 ahead of the car). `h(x)` is C1-continuous everywhere, which a test verifies at every feature knot, feature edge and chunk boundary.
 
-**Generation**
+**Layers.** `h(x) = base hills + level offset + features`.
 
-- Chunks of 200 m are generated ahead of the car (about 3 chunks lookahead) and discarded behind it.
-- Base shape: a sum of 3 to 4 octaves of seeded smooth noise. Control points are connected with **cubic Hermite (C1-continuous)** splines so there are no kinks.
-- **Feature injection** (seeded, weighted by difficulty): launch ramps (steep rising lips), valleys and gaps (a depression at least 2.5 m below the takeoff line and 8 m or more wide), long descents (for slope match), rolling hills and plateaus.
-- **Difficulty ramp:** amplitude, maximum slope and feature frequency increase gradually with distance, with a cap so the terrain stays survivable.
-- A **solvability pass** rejects any segment with a slope steeper than the drive-able maximum for a non-trick run, so there are no unwinnable walls.
+1. **Base hills.** A sum of 4 octaves of smooth value noise (quintic-interpolated hash lattice). Defaults: 6.5 m amplitude and 260 m wavelength for the first octave, with each further octave at 0.4× amplitude and 0.5× wavelength. The hills fade in after a **flat 40 m spawn zone** (over 600 m) and grow with distance (difficulty ×1.0 rising 0.15 per km, capped at ×2.5). Terrain left of the start is flat.
+2. **Level offset.** Long descents and climbs permanently change the ground level. Offsets accumulate chunk by chunk, are biased back toward zero beyond ±25 m, and hard-limited to ±45 m, so the course cannot drift away or reach the kill plane.
+3. **Features.** Each 200 m chunk is populated from its own seeded stream with 2 to 4 non-overlapping features (more at high difficulty), kept 10 m clear of the chunk edges.
+
+**Feature types** (color in the debug viewer in brackets). Sizes are drawn from tunable ranges, biased toward the high end as difficulty rises.
+
+| Feature | Shape | Purpose |
+| --- | --- | --- |
+| **Launch ramp** (orange) | Convex rise of 1.8 to 3.6 m at a 24° to 35° lip angle, then a sharp rounded crest and drop | Airtime, flips |
+| **Gap / valley** (red) | Steep entry wall (28° to 42°), flat floor 8 to 20 m wide, 3 to 6 m deep, climbable exit (16° to 24°) | Gap jump. Generated gaps always meet the SDS 5.2 minimums |
+| **Long descent** (blue) | Permanent 6 to 20 m drop at 16° to 30° | Slope match (needs a descent steeper than 15°) |
+| **Long climb** (teal) | Permanent 6 to 20 m rise at 10° to 20° | Momentum test, and the counterweight that keeps the level bounded |
+| **Plateau** (green) | Base hills blended smoothly to a flat shelf over 30 to 60 m | Rest stretch, safe landing |
+| *Plain hills* (grey) | The base layer alone | Terrain between features |
+
+**Solvability.** The base hills have an analytic worst-case slope bound, `d_cap · Σ 3.75·a/w + envelope and difficulty terms`, which is checked against `max_drivable_slope_deg` (40°) at construction, so a config whose hills could produce an unclimbable wall fails to load. Features are then validated in context at 0.25 m resolution against the uphill limit (40°) and a separate downhill limit (60°, since a cliff-like drop is survivable). A failing feature is re-rolled up to 4 times, then dropped. Because the base layer alone is always within limits, a chunk can never end up unwinnable.
+
+**Collision notes.** Segments carry a 0.1 m radius for thickness. `Segment.set_neighbors` is deliberately not used: in testing it let bodies fall through the ground.
 
 ---
 
@@ -126,6 +143,17 @@ Two keys produce 4 discrete actions, identical for humans and the AI.
 - The torque ramp state is part of `SimState` (so the AI can observe it) and deterministic. There is **no random noise** anywhere in the controls.
 - **Both-keys damping:** angular velocity is multiplied by a decay factor per step (default about 0.90 per step at 60 Hz), tunable.
 
+**Implementation (M3).** `TiltController` (`sim/controls.py`) keeps a ramp level per key. Defaults:
+
+| Parameter | Tilt-up (hood up) | Tilt-down (hood down) |
+| --- | --- | --- |
+| Peak torque | 900 N·m | 1,440 N·m (1.6×) |
+| Ramp to peak | 0.18 s | 0.08 s |
+| Press overshoot | none | +35%, decaying linearly over 0.10 s, re-fired on every new press |
+| Release | falls to zero over 0.06 s | same |
+
+Torque is scaled by 1.0 airborne and 0.15 whenever either wheel is grounded. BOTH keys apply no tilt torque and damp the chassis spin by 0.90 per step. The ramp levels are part of `SimState` (`tilt_up`, `tilt_down` including the overshoot), so the AI can observe them. Measured feel on the current numbers (car held in the air, no other forces): holding tilt-down completes a front flip in about 0.95 s and tilt-up a back flip in about 1.27 s; a 0.1 s tap of tilt-down produces about 5× the spin of the same tap of tilt-up; holding both keys stops a full-speed spin in about 0.8 s. These are first-pass numbers derived from measurement and need hands-on playtesting.
+
 ### 4.3 Fuel
 
 | Parameter | Default |
@@ -142,6 +170,8 @@ The drive target speed is a smooth, saturating function of fuel:
 `v_target = v_min + (v_max − v_min) × (fuel / 100)^0.6`
 
 Defaults: `v_min = 6 m/s`, `v_max = 28 m/s`. At fuel = 0 the motor cuts out and the car coasts. The run ends on **stall**: speed under 0.5 m/s for 2 s (or any death).
+
+**Implementation (M2).** Each grounded wheel is torqued by a proportional controller, `τ = clamp(gain × (ω_target − ω), −300, +150) N·m` (gain 8; the +150 side is a braking limit at half of max torque, so the car can exceed `v_target` downhill but is never driven past it). A wheel that is off the ground receives no torque: driving a wheel in the air spins it up and causes a bounce on landing, and it would also break free-spin momentum conservation. The motor's reaction torque is applied to the chassis (the nose lifts under hard acceleration); `drive_reaction` can scale it down. On flat ground the car reaches about 13 m/s after 2 s and 17 m/s after 2.5 s, with both wheels grounded about 80% of the time and vertical bounce under 0.15 m/s.
 
 **Snowball mitigation:** speed is capped at `v_max` by the motor, burn rises with speed, and style fuel has diminishing returns and per-jump caps (see 6.3).
 
@@ -231,7 +261,7 @@ The run ends when any of the following occur:
 2. A stall: speed under 0.5 m/s for 2 s.
 3. The car falls below a kill plane (a safety net for terrain bugs).
 
-The end reason is recorded in `SimState` (`DEATH_BODY`, `STALL`, `OUT_OF_BOUNDS`).
+The end reason is recorded in `SimState` (`DEATH_BODY`, `STALL`, `OUT_OF_BOUNDS`), and the world records which hull zone caused a body death (`death_zone`). The stall timer only starts once the car has moved forward (horizontal speed of at least 0.5 m/s), so the settling drop at spawn cannot trigger it.
 
 ---
 
@@ -271,6 +301,20 @@ Recommended starting point: PPO via Stable-Baselines3 with vectorized environmen
 
 ## 9. Viewer and Human Play
 
+### 9.1 Terrain debug viewer (M1)
+`python -m hillflip.tools.view_terrain --seed N` opens a scrolling view of any seeded course with every generated feature color-coded (see 3.3), translucent bands and labels behind each feature, chunk boundaries, a distance ruler, and a HUD (seed, x, height, slope, difficulty, current feature). Keys: arrows or A/D scroll, mouse wheel zoom, N/P/R change seed, M toggles slope coloring (green flat, red steep uphill, blue steep downhill), L legend, C chunk lines, T labels. `--screenshot PATH` renders one frame headlessly and exits, and the same render path is covered by tests.
+
+### 9.2 Playable game (M3)
+`python -m hillflip.tools.play --seed N` runs the game: a fixed 60 Hz simulation driven by an accumulator (frame gaps are clamped to 0.1 s), a smooth camera with look-ahead that zooms out with speed and height above the ground, and a clean terrain look (feature coloring can be toggled on with **F** for practice).
+
+- **Controls:** Up/W hood up, Down/S hood down, both to stop the spin, neither to spin freely. **R** next seed, **Backspace** retry, **Tab** debug panel, **F** terrain feature overlay, **Space** pause, **Esc** quit.
+- **HUD:** distance, fuel gauge (green above 50%, amber above 25%, red below), speed in km/h, airtime counter, and key indicators. A game-over overlay shows the cause, which hull part hit, distance and time.
+- **Debug panel (Tab):** tilt ramp bars (including overshoot), spin rate, angle, omega, wheel contacts, velocity, ground height and slope, difficulty, step count. It shows what the AI will later observe.
+- **Replays:** every run records its input and is saved on game over as `replays/seed<N>_<distance>m.json` (config hash, seed, actions, final state digest). A test verifies that a recorded session replays bit-for-bit.
+- **Headless frames:** `--screenshot PATH` with `--steps` and `--script "down:22,both:10"` renders a frame after scripted input, for docs and visual checks.
+
+### 9.3 Viewer requirements (original design)
+
 - Pygame window at 60 FPS with a side-scrolling camera that follows the car with look-ahead and zooms out slightly with speed.
 - Keys: **Up arrow / W** = tilt-up, **Down arrow / S** = tilt-down, both = damping. **R** restarts with a new seed, **Esc** quits.
 - HUD: distance, fuel gauge (colour-coded), current style points, animated trick popups, landing grade letter (S/A/B/C/F) with the multiplier, active combo icons.
@@ -291,11 +335,14 @@ All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`conf
 | Area | Test |
 | --- | --- |
 | Determinism | The same `(seed, actions)` produces a bit-identical state hash after N steps, run twice, and across separate processes with different `PYTHONHASHSEED` values |
-| Terrain | Continuity (C1), no unreachable walls, and chunk boundaries are seamless |
-| Controls | Scripted inputs produce the expected angular velocity profile for each action |
+| Terrain | Same seed gives identical terrain regardless of query order; C1 slope continuity at every knot, feature edge and chunk boundary; slopes never exceed the uphill and downhill limits across many seeds; the base-slope bound is enforced at construction; level offset stays within limits and above the kill plane; all feature kinds appear, never overlap, and stay clear of chunk edges; generated gaps meet the gap-jump minimums; descents can reach slope-match steepness; the collider streams chunks and matches `h(x)`; terrain never consumes the world RNG |
+| Viewer | Headless screenshots contain the feature colors; slope mode omits feature overlays; the interactive loop handles key events |
+| Controls | Up ramps smoothly with no overshoot; down is stronger, faster and spikes on every press; release decays quickly; BOTH applies no tilt torque; tap response of down is more than 3× up; the controller is deterministic; ramp levels appear in the state; ground contact scales torque down; front flip is faster than back flip and BOTH stops the spin; handsfree air time leaves rotation untouched |
+| Game app | Fixed steps follow wall-clock time and huge gaps are clamped; keys become the recorded action; pause; game over saves a replay once and it verifies bit-for-bit; restart keys; HUD, debug panel and overlays draw; camera zooms out when high; the interactive loop runs headless |
 | Tricks | Synthetic trajectories verify each detector, including the edge cases (partial rotations, reversals, key press mid-air for handsfree) |
 | Landing | Scripted touchdowns verify each grade band |
-| Fuel/economy | A no-trick bot dies within the target window (70 to 100 s) |
+| Car | Settles on both wheels; accelerates toward the target speed and burns fuel; an empty tank cuts the motor; no wheel torque or motor reaction while airborne; wheel landings are safe; hull contact is fatal for several orientations and the end is sticky; kill plane; stall (and no stall before moving); contact flags in the state |
+| Fuel/economy | Target speed is monotonic and bounded; burn is zero at rest and matches the SDS figure at 20 m/s. A no-trick bot dies within the target window (70 to 100 s) once the economy is tuned (M5) |
 | Env API | The Gymnasium env passes `check_env`; observation bounds are respected |
 | Performance | `benchmark.py` meets the steps/s target |
 
@@ -306,10 +353,10 @@ All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`conf
 | # | Milestone | Deliverable | Status |
 | --- | --- | --- | --- |
 | M0 | Project skeleton | Repo, config, CI, determinism harness | Done |
-| M1 | Terrain | Seeded generator plus a debug viewer | Next |
-| M2 | Car physics | Drivable car, suspension, fuel-based speed, death detection | |
-| M3 | Controls feel | Torque model tuned by hand; playable build | |
-| M4 | Airtime, tricks, landings | All 9 tricks, grades, scoring, fuel conversion, HUD popups | |
+| M1 | Terrain | Seeded generator plus a debug viewer | Done |
+| M2 | Car physics | Drivable car, suspension, fuel-based speed, death detection | Done |
+| M3 | Controls feel | Full torque model; playable build with HUD, debug panel and replays | Done |
+| M4 | Airtime, tricks, landings | All 9 tricks, grades, scoring, fuel conversion, HUD popups | Next |
 | M5 | Combos and barrels | Combo effects, barrel spawning, economy tuning | |
 | M6 | Gym env | Observation, rewards, headless benchmark, random-agent baseline | |
 | M7 | AI training | PPO baseline, curriculum, watch mode for the trained agent | |
@@ -324,7 +371,9 @@ All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`conf
 3. **Reward hacking.** The agent may find unintended strategies (e.g. exploiting the damping brake). We'll monitor it with replays and adjust the config.
 4. **Trick exploitability.** Combo and alternate-flip bonuses could dominate the economy. The per-jump caps and diminishing returns are the main safeguards, and they need playtesting.
 5. **Sparse learning signal.** Trick-based fuel gain may be hard for RL to discover, so the `distance+style` reward mode and the terrain curriculum are included as mitigations.
-6. **Callback cost in M2.** The M0 placeholder is a single body, so the benchmark (about 90,000 steps/s) is optimistic. Keep per-step Python work minimal in the car and tricks code and re-measure against the 5,000 steps/s target.
+6. **Hill wildness vs. guaranteed solvability.** Hill steepness is capped by the analytic slope bound, so wilder terrain comes from larger and longer hills, features and difficulty, not from steeper base noise. Tune amplitude and wavelength together, and expect `Terrain` to refuse configs that break the bound.
+7. **Seams between collision segments.** Chunk polylines are made of 0.5 m segments with a small radius. In M2 the car rolls over chunk seams on flat ground and hills without snagging, but keep watching for bumps once speeds and jumps increase.
+8. **Performance headroom.** With the real car the sim runs at roughly 6,000 to 8,000 steps/s including terrain generation, only modestly above the 5,000 steps/s target, and trick detection (M4) and the observation builder (M6) will add Python work. Likely mitigations: cheaper contact queries (collision callbacks instead of polling arbiters), caching terrain lookahead, and running several environments in parallel.
 
 ---
 
@@ -334,3 +383,6 @@ All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`conf
 | --- | --- |
 | 1.0 | Initial specification, approved |
 | 1.1 | M0 complete. Added `determinism.py`, `replay.py` and tool modules to the layout (2.2); documented the manual air-drag requirement (3.2); expanded the determinism test (11); added milestone status (12) and the M2 performance risk (13) |
+| 1.2 | M1 complete. Documented the implemented terrain model, feature table and solvability rules (3.3); random-access determinism for terrain (2.3); the terrain debug viewer (9.1); expanded terrain and viewer tests (11); new risks (13) |
+| 1.3 | M2 complete. Implemented the car (3.1), per-wheel grounded drive and its tuning (4.4), death and stall details (7), car tests (11), and the performance headroom risk (13). Fixed two bugs found while tuning: the terrain collision surface sat one segment-radius above `h(x)`, and collision chunks did not cover x < 0 |
+| 1.4 | M3 complete. Full tilt torque model with measured feel numbers (4.2), playable game, HUD, debug panel and replay saving (9.2), tilt levels added to the state, default zoom raised to 56 px/m, expanded control and app tests (11) |

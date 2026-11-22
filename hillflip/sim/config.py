@@ -24,11 +24,12 @@ import yaml
 class PhysicsConfig:
     dt: float = 1.0 / 60.0  # fixed timestep (s). Never variable in the sim.
     solver_iterations: int = 20  # fixed number of Pymunk solver iterations
+    collision_slop: float = 0.02  # allowed overlap (m); small keeps resting contact tight
     gravity: float = 12.0  # m/s^2 (arcade-heavy)
     air_drag: float = 0.02  # small linear drag
     angular_drag: float = 0.0  # zero => angular momentum preserved in free-spin
-    kill_plane_y: float = -60.0  # OUT_OF_BOUNDS below this (m)
-    px_per_m: float = 40.0  # viewer scale only
+    kill_plane_y: float = -120.0  # OUT_OF_BOUNDS below this (m)
+    px_per_m: float = 56.0  # viewer scale only
 
 
 @dataclass
@@ -40,13 +41,21 @@ class CarConfig:  # M2
     wheel_mass: float = 15.0
     wheel_friction: float = 1.5
     wheelbase: float = 1.6
+    body_friction: float = 0.8
+    # Drive (SDS 4.4): per-wheel torque toward the fuel-derived target speed.
+    drive_max_torque: float = 300.0  # N*m per wheel
+    drive_gain: float = 8.0  # N*m per rad/s of wheel-speed error
+    drive_brake_ratio: float = 0.5  # braking torque limit when over target speed
+    drive_reaction: float = 1.0  # share of motor reaction torque applied to the chassis
+    start_clearance_m: float = 0.15  # initial gap between wheels and ground
 
 
 @dataclass
 class SuspensionConfig:  # M2 (placeholder values)
     stiffness: float = 9000.0
     damping: float = 600.0
-    travel: float = 0.3
+    travel: float = 0.3  # groove length; wheel slides this far between full bump and droop
+    rest_fraction: float = 0.65  # spring rest length as a fraction of travel
 
 
 @dataclass
@@ -57,6 +66,7 @@ class TorqueConfig:  # M3 (placeholder values; feel is tuned by hand)
     down_ramp_s: float = 0.08
     down_overshoot: float = 0.35  # extra fraction on key press, decays
     overshoot_decay_s: float = 0.10
+    release_s: float = 0.06  # how fast either torque falls back to zero on key release
     air_factor: float = 1.0  # torque scale when airborne
     ground_factor: float = 0.15  # torque scale when any wheel touches
     both_damping_per_step: float = 0.90  # omega multiplier per step, both keys
@@ -82,25 +92,62 @@ class FuelConfig:  # M2 / M5
 @dataclass
 class TerrainConfig:  # M1
     chunk_length_m: float = 200.0
-    lookahead_chunks: int = 3
-    segment_resolution_m: float = 0.5
+    lookahead_chunks: int = 3  # chunks of collision geometry kept ahead of the car
+    chunks_behind: int = 1  # chunks kept behind the car
+    segment_resolution_m: float = 0.5  # collision polyline resolution
+
+    # Base hills: sum of smooth value-noise octaves (SDS 3.3).
     octaves: int = 4
-    base_amplitude_m: float = 6.0
-    base_wavelength_m: float = 90.0
+    base_amplitude_m: float = 6.5
+    base_wavelength_m: float = 260.0
+    octave_amplitude_decay: float = 0.4
+    octave_wavelength_decay: float = 0.5
+
+    # Spawn zone and difficulty ramp.
+    spawn_flat_m: float = 40.0  # perfectly flat start
+    spawn_ramp_in_m: float = 600.0  # hills fade in over this distance
     difficulty_ramp_per_km: float = 0.15
     difficulty_cap: float = 2.5
-    max_drivable_slope_deg: float = 40.0
-    gap_min_depth_m: float = 2.5
-    gap_min_width_m: float = 8.0
+
+    # Solvability (SDS 3.3): checked by construction (base) and by rejection (features).
+    max_drivable_slope_deg: float = 40.0  # steepest uphill allowed anywhere
+    max_descent_slope_deg: float = 60.0  # steepest downhill allowed (cliff-like drops)
+
+    # Long descents/climbs change the base level; it is kept within a band.
+    offset_band_m: float = 25.0  # beyond this, steps are biased back toward zero
+    offset_limit_m: float = 45.0  # hard limit on cumulative level change
+
+    feature_attempts: int = 4  # re-rolls before a rejected feature is dropped
+    feature_spacing_m: list[float] = field(default_factory=lambda: [15.0, 45.0])
     feature_weights: dict[str, float] = field(
         default_factory=lambda: {
             "ramp": 1.0,
             "gap": 0.6,
             "descent": 0.8,
-            "rolling": 1.5,
+            "climb": 0.6,
             "plateau": 0.5,
+            "rolling": 1.5,  # "rolling" = leave a stretch of plain hills
         }
     )
+
+    # Gap jump definition (SDS 5.2): generated gaps must always satisfy these minimums.
+    gap_min_depth_m: float = 2.5
+    gap_min_width_m: float = 8.0
+
+    # Per-feature parameter ranges [min, max]. Difficulty biases picks toward the max.
+    ramp_height_m: list[float] = field(default_factory=lambda: [1.8, 3.6])
+    ramp_lip_angle_deg: list[float] = field(default_factory=lambda: [24.0, 35.0])
+    ramp_drop_angle_deg: list[float] = field(default_factory=lambda: [30.0, 45.0])
+    gap_depth_m: list[float] = field(default_factory=lambda: [3.0, 6.0])
+    gap_width_m: list[float] = field(default_factory=lambda: [8.0, 20.0])
+    gap_entry_angle_deg: list[float] = field(default_factory=lambda: [28.0, 42.0])
+    gap_exit_angle_deg: list[float] = field(default_factory=lambda: [16.0, 24.0])
+    descent_drop_m: list[float] = field(default_factory=lambda: [6.0, 20.0])
+    descent_angle_deg: list[float] = field(default_factory=lambda: [16.0, 30.0])
+    climb_rise_m: list[float] = field(default_factory=lambda: [6.0, 20.0])
+    climb_angle_deg: list[float] = field(default_factory=lambda: [10.0, 20.0])
+    plateau_length_m: list[float] = field(default_factory=lambda: [30.0, 60.0])
+    plateau_edge_m: float = 12.0
 
 
 @dataclass

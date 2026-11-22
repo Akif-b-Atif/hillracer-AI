@@ -22,17 +22,30 @@ def test_different_actions_diverge():
     assert rollout(cfg, 3, [0] * 120)[1] != rollout(cfg, 3, [1] * 120)[1]
 
 
+def lifted_world(seed=0, height=30.0):
+    """A world whose car is high above the ground, so it stays airborne for a while."""
+    w = World(SimConfig(), seed)
+    for b in w.car.bodies:
+        b.position = (b.position.x, b.position.y + height)
+    return w
+
+
 def test_each_action_has_distinct_effect():
-    cfg = SimConfig()
-    finals = {a: rollout(cfg, 0, [a] * 60)[0].omega for a in range(4)}
-    assert finals[1] > 0 > finals[2]  # up raises hood (+), down lowers (-)
-    assert abs(finals[0]) < 1e-9  # free rotation: nothing applied
+    omegas = {}
+    for a in range(4):
+        w = lifted_world()
+        for _ in range(30):
+            w.step(a)
+        assert not w.contacts.grounded, "test premise: car must be airborne"
+        omegas[a] = w.state.omega
+    assert omegas[1] > 0 > omegas[2]  # up raises the hood (+), down lowers it (-)
+    assert abs(omegas[0]) < 1e-6  # free rotation: nothing applied
+    assert abs(omegas[3]) < 1e-6  # both keys with no spin: nothing to damp
 
 
 def test_both_keys_damp_spin():
-    cfg = SimConfig()
-    w = World(cfg, 0)
-    for _ in range(30):
+    w = lifted_world()
+    for _ in range(20):
         w.step(1)
     spinning = abs(w.state.omega)
     for _ in range(30):
@@ -41,15 +54,18 @@ def test_both_keys_damp_spin():
 
 
 def test_free_spin_conserves_angular_momentum_while_airborne():
-    cfg = SimConfig()
-    w = World(cfg, 0)
+    w = lifted_world()
     for _ in range(10):
         w.step(1)
-    omega = w.state.omega
-    for _ in range(10):
+    for _ in range(8):  # let the key-release ramp (0.06 s) finish before measuring
         w.step(0)
-    assert w.state.y > 1.0, "test premise: body must still be airborne (no floor contact)"
-    assert abs(w.state.omega - omega) < 1e-6
+    before = w.car.angular_momentum()
+    for _ in range(20):
+        w.step(0)
+    assert not w.contacts.grounded, "test premise: car must be airborne"
+    after = w.car.angular_momentum()
+    # Only the small linear air drag (about 0.7% over 20 steps) may remove momentum.
+    assert abs(after - before) < 0.015 * abs(before)
 
 
 def test_fixed_timestep_and_run_end_is_sticky():

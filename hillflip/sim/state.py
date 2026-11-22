@@ -42,6 +42,10 @@ class SimState:
     fuel: float
     distance: float
     end_reason: EndReason = EndReason.RUNNING
+    front_contact: bool = False
+    rear_contact: bool = False
+    tilt_up: float = 0.0  # tilt-up torque level, 0..1 (ramp state)
+    tilt_down: float = 0.0  # tilt-down level incl. press overshoot, 0..1+
 
     @property
     def done(self) -> bool:
@@ -50,7 +54,7 @@ class SimState:
     def to_bytes(self) -> bytes:
         """Exact float64 bytes. Used for bit-identical determinism checks."""
         return struct.pack(
-            "<qdddddddddb",
+            "<qdddddddddbbbdd",
             self.step,
             self.time,
             self.x,
@@ -62,6 +66,10 @@ class SimState:
             self.fuel,
             self.distance,
             int(self.end_reason),
+            int(self.front_contact),
+            int(self.rear_contact),
+            self.tilt_up,
+            self.tilt_down,
         )
 
     def digest(self) -> str:

@@ -1,11 +1,12 @@
 physics:
   dt: 0.016666666666666666
   solver_iterations: 20
+  collision_slop: 0.02
   gravity: 12.0
   air_drag: 0.02
   angular_drag: 0.0
-  kill_plane_y: -60.0
-  px_per_m: 40.0
+  kill_plane_y: -120.0
+  px_per_m: 56.0
 car:
   chassis_length: 2.6
   chassis_height: 0.7
@@ -14,10 +15,17 @@ car:
   wheel_mass: 15.0
   wheel_friction: 1.5
   wheelbase: 1.6
+  body_friction: 0.8
+  drive_max_torque: 300.0
+  drive_gain: 8.0
+  drive_brake_ratio: 0.5
+  drive_reaction: 1.0
+  start_clearance_m: 0.15
 suspension:
   stiffness: 9000.0
   damping: 600.0
   travel: 0.3
+  rest_fraction: 0.65
 torque:
   up_peak: 900.0
   down_peak_ratio: 1.6
@@ -25,6 +33,7 @@ torque:
   down_ramp_s: 0.08
   down_overshoot: 0.35
   overshoot_decay_s: 0.1
+  release_s: 0.06
   air_factor: 1.0
   ground_factor: 0.15
   both_damping_per_step: 0.9
@@ -45,21 +54,71 @@ fuel:
 terrain:
   chunk_length_m: 200.0
   lookahead_chunks: 3
+  chunks_behind: 1
   segment_resolution_m: 0.5
   octaves: 4
-  base_amplitude_m: 6.0
-  base_wavelength_m: 90.0
+  base_amplitude_m: 6.5
+  base_wavelength_m: 260.0
+  octave_amplitude_decay: 0.4
+  octave_wavelength_decay: 0.5
+  spawn_flat_m: 40.0
+  spawn_ramp_in_m: 600.0
   difficulty_ramp_per_km: 0.15
   difficulty_cap: 2.5
   max_drivable_slope_deg: 40.0
-  gap_min_depth_m: 2.5
-  gap_min_width_m: 8.0
+  max_descent_slope_deg: 60.0
+  offset_band_m: 25.0
+  offset_limit_m: 45.0
+  feature_attempts: 4
+  feature_spacing_m:
+  - 15.0
+  - 45.0
   feature_weights:
     ramp: 1.0
     gap: 0.6
     descent: 0.8
-    rolling: 1.5
+    climb: 0.6
     plateau: 0.5
+    rolling: 1.5
+  gap_min_depth_m: 2.5
+  gap_min_width_m: 8.0
+  ramp_height_m:
+  - 1.8
+  - 3.6
+  ramp_lip_angle_deg:
+  - 24.0
+  - 35.0
+  ramp_drop_angle_deg:
+  - 30.0
+  - 45.0
+  gap_depth_m:
+  - 3.0
+  - 6.0
+  gap_width_m:
+  - 8.0
+  - 20.0
+  gap_entry_angle_deg:
+  - 28.0
+  - 42.0
+  gap_exit_angle_deg:
+  - 16.0
+  - 24.0
+  descent_drop_m:
+  - 6.0
+  - 20.0
+  descent_angle_deg:
+  - 16.0
+  - 30.0
+  climb_rise_m:
+  - 6.0
+  - 20.0
+  climb_angle_deg:
+  - 10.0
+  - 20.0
+  plateau_length_m:
+  - 30.0
+  - 60.0
+  plateau_edge_m: 12.0
 tricks:
   flip_threshold_deg: 330.0
   double_flip_threshold_deg: 690.0
