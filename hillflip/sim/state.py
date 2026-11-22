@@ -1,0 +1,68 @@
+"""Action space and the immutable per-step state snapshot (SDS 4.1, 2.3)."""
+
+from __future__ import annotations
+
+import hashlib
+import struct
+from dataclasses import dataclass
+from enum import IntEnum
+
+
+class Action(IntEnum):
+    """4 discrete actions, identical for humans and the AI."""
+
+    NONE = 0  # free rotation, momentum conserved; only state that earns handsfree
+    UP = 1  # tilt hood up
+    DOWN = 2  # tilt hood down
+    BOTH = 3  # active angular damping
+
+
+class EndReason(IntEnum):
+    RUNNING = 0
+    DEATH_BODY = 1
+    STALL = 2
+    OUT_OF_BOUNDS = 3
+
+
+def keys_to_action(up: bool, down: bool) -> Action:
+    """Shared by keyboard input and any agent that thinks in key states."""
+    return Action((1 if up else 0) | (2 if down else 0))
+
+
+@dataclass(frozen=True)
+class SimState:
+    step: int
+    time: float
+    x: float
+    y: float
+    angle: float
+    vx: float
+    vy: float
+    omega: float
+    fuel: float
+    distance: float
+    end_reason: EndReason = EndReason.RUNNING
+
+    @property
+    def done(self) -> bool:
+        return self.end_reason != EndReason.RUNNING
+
+    def to_bytes(self) -> bytes:
+        """Exact float64 bytes. Used for bit-identical determinism checks."""
+        return struct.pack(
+            "<qdddddddddb",
+            self.step,
+            self.time,
+            self.x,
+            self.y,
+            self.angle,
+            self.vx,
+            self.vy,
+            self.omega,
+            self.fuel,
+            self.distance,
+            int(self.end_reason),
+        )
+
+    def digest(self) -> str:
+        return hashlib.sha256(self.to_bytes()).hexdigest()

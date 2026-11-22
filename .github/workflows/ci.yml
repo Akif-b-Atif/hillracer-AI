@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check .
+      - name: Unit tests
+        run: pytest
+      - name: Determinism harness (cross-process)
+        run: python -m hillflip.tools.check_determinism --seeds 5 --steps 600 --subprocess
+      - name: Default config is in sync
+        run: |
+          python -m hillflip.tools.dump_config /tmp/default.yaml
+          diff /tmp/default.yaml configs/default.yaml

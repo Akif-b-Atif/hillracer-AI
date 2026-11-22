@@ -1,0 +1,109 @@
+physics:
+  dt: 0.016666666666666666
+  solver_iterations: 20
+  gravity: 12.0
+  air_drag: 0.02
+  angular_drag: 0.0
+  kill_plane_y: -60.0
+  px_per_m: 40.0
+car:
+  chassis_length: 2.6
+  chassis_height: 0.7
+  chassis_mass: 120.0
+  wheel_radius: 0.4
+  wheel_mass: 15.0
+  wheel_friction: 1.5
+  wheelbase: 1.6
+suspension:
+  stiffness: 9000.0
+  damping: 600.0
+  travel: 0.3
+torque:
+  up_peak: 900.0
+  down_peak_ratio: 1.6
+  up_ramp_s: 0.18
+  down_ramp_s: 0.08
+  down_overshoot: 0.35
+  overshoot_decay_s: 0.1
+  air_factor: 1.0
+  ground_factor: 0.15
+  both_damping_per_step: 0.9
+fuel:
+  capacity: 100.0
+  base_burn: 0.8
+  burn_per_speed: 0.02
+  v_min: 6.0
+  v_max: 28.0
+  speed_exponent: 0.6
+  stall_speed: 0.5
+  stall_time_s: 2.0
+  barrel_small: 25.0
+  barrel_large: 50.0
+  barrel_large_prob: 0.4
+  barrel_spacing_min_m: 300.0
+  barrel_spacing_max_m: 500.0
+terrain:
+  chunk_length_m: 200.0
+  lookahead_chunks: 3
+  segment_resolution_m: 0.5
+  octaves: 4
+  base_amplitude_m: 6.0
+  base_wavelength_m: 90.0
+  difficulty_ramp_per_km: 0.15
+  difficulty_cap: 2.5
+  max_drivable_slope_deg: 40.0
+  gap_min_depth_m: 2.5
+  gap_min_width_m: 8.0
+  feature_weights:
+    ramp: 1.0
+    gap: 0.6
+    descent: 0.8
+    rolling: 1.5
+    plateau: 0.5
+tricks:
+  flip_threshold_deg: 330.0
+  double_flip_threshold_deg: 690.0
+  inverted_window_deg: 45.0
+  inverted_min_s: 0.6
+  handsfree_min_air_s: 1.0
+  close_call_air_m: 0.15
+  close_call_landing_m: 0.1
+  slope_match_tol_deg: 10.0
+  slope_match_min_descent_deg: 15.0
+  slope_match_min_air_s: 0.5
+  airborne_debounce_steps: 3
+  pts_flip: 100.0
+  pts_alternate_per_reversal: 150.0
+  pts_inverted_base: 80.0
+  pts_inverted_per_0_1s: 10.0
+  pts_handsfree: 120.0
+  pts_close_call: 90.0
+  pts_double_flip: 350.0
+  pts_slope_match: 150.0
+  pts_gap_jump: 200.0
+landing:
+  s_dt_s: 0.03
+  s_angle_deg: 8.0
+  a_dt_s: 0.08
+  a_angle_deg: 15.0
+  b_angle_deg: 25.0
+  c_angle_deg: 35.0
+  mult_s: 2.0
+  mult_a: 1.5
+  mult_b: 1.0
+  mult_c: 0.75
+  mult_f: 0.5
+  hard_impact_vy: 14.0
+scoring:
+  fuel_per_style: 0.04
+  per_jump_fuel_cap: 35.0
+  air_coeff: 0.4
+  air_exponent: 0.8
+  air_cap_s: 6.0
+combos:
+  momentum_impulse_mps: 3.0
+  momentum_boost_s: 3.0
+  efficiency_burn_scale: 0.7
+  efficiency_s: 5.0
+  overdrive_cap_scale: 1.5
+  cooldown_s: 2.0
