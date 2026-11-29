@@ -46,6 +46,14 @@ class SimState:
     rear_contact: bool = False
     tilt_up: float = 0.0  # tilt-up torque level, 0..1 (ramp state)
     tilt_down: float = 0.0  # tilt-down level incl. press overshoot, 0..1+
+    # Jump state (M4): what the AI will observe about the current jump
+    air_time: float = 0.0  # seconds in the current jump (0 when on the ground)
+    rot_acc: float = 0.0  # accumulated rotation this jump, rad (hood-down is negative)
+    inverted_s: float = 0.0  # current continuous time upside down
+    pending_points: float = 0.0  # base trick points detected so far this jump
+    total_style: float = 0.0  # style points banked this run
+    handsfree: bool = False  # in the air and no key touched yet
+    jumps: int = 0  # jumps banked this run
 
     @property
     def done(self) -> bool:
@@ -54,7 +62,7 @@ class SimState:
     def to_bytes(self) -> bytes:
         """Exact float64 bytes. Used for bit-identical determinism checks."""
         return struct.pack(
-            "<qdddddddddbbbdd",
+            "<qdddddddddbbbdddddddbq",
             self.step,
             self.time,
             self.x,
@@ -70,6 +78,13 @@ class SimState:
             int(self.rear_contact),
             self.tilt_up,
             self.tilt_down,
+            self.air_time,
+            self.rot_acc,
+            self.inverted_s,
+            self.pending_points,
+            self.total_style,
+            int(self.handsfree),
+            self.jumps,
         )
 
     def digest(self) -> str:

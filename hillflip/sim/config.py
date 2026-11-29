@@ -23,7 +23,8 @@ import yaml
 @dataclass
 class PhysicsConfig:
     dt: float = 1.0 / 60.0  # fixed timestep (s). Never variable in the sim.
-    solver_iterations: int = 20  # fixed number of Pymunk solver iterations
+    substeps: int = 4  # physics sub-steps per step: smooth springs and stable contacts
+    solver_iterations: int = 10  # fixed Pymunk solver iterations per substep
     collision_slop: float = 0.02  # allowed overlap (m); small keeps resting contact tight
     gravity: float = 12.0  # m/s^2 (arcade-heavy)
     air_drag: float = 0.02  # small linear drag
@@ -33,43 +34,53 @@ class PhysicsConfig:
 
 
 @dataclass
-class CarConfig:  # M2
-    chassis_length: float = 2.6
+class CarConfig:  # M2, retuned in the M3.1 feel pass
+    chassis_length: float = 2.4
     chassis_height: float = 0.7
     chassis_mass: float = 120.0
-    wheel_radius: float = 0.4
+    wheel_radius: float = 0.45
     wheel_mass: float = 15.0
     wheel_friction: float = 1.5
-    wheelbase: float = 1.6
-    body_friction: float = 0.8
+    wheelbase: float = 2.0  # long wheelbase + short overhangs: the car can pitch a long way
+    body_friction: float = 0.3  # low, so a scraping hull slides instead of tripping the car
+    hull_bottom_y: float = -0.05  # underside of the hull, chassis-local (m)
+    groove_offset: float = 0.05  # suspension top sits this far above the hull underside
+    # Wheel contact is measured by distance, with hysteresis (no per-step flicker).
+    wheel_touch_gap: float = 0.04  # touching when the tire is this close to the ground (m)
+    wheel_leave_gap: float = 0.08  # ...and stays touching until it is this far
+    # Forgiving hull rule (M3.1): a brush is not a crash. Hull contact kills only if it
+    # lasts hull_grace_s, or hits with at least hull_death_impulse (N*s) in a single step.
+    hull_grace_s: float = 0.10
+    hull_death_impulse: float = 220.0
     # Drive (SDS 4.4): per-wheel torque toward the fuel-derived target speed.
-    drive_max_torque: float = 300.0  # N*m per wheel
+    drive_max_torque: float = 320.0  # N*m per wheel
     drive_gain: float = 8.0  # N*m per rad/s of wheel-speed error
     drive_brake_ratio: float = 0.5  # braking torque limit when over target speed
-    drive_reaction: float = 1.0  # share of motor reaction torque applied to the chassis
+    drive_reaction: float = 0.3  # share of motor reaction torque applied to the chassis
     start_clearance_m: float = 0.15  # initial gap between wheels and ground
 
 
 @dataclass
-class SuspensionConfig:  # M2 (placeholder values)
-    stiffness: float = 9000.0
-    damping: float = 600.0
-    travel: float = 0.3  # groove length; wheel slides this far between full bump and droop
+class SuspensionConfig:  # M2, retuned in the M3.1 feel pass
+    stiffness: float = 8000.0
+    damping: float = 1100.0  # damping ratio about 0.7: settles without bouncing
+    travel: float = 0.45  # groove length between full bump and full droop
     rest_fraction: float = 0.65  # spring rest length as a fraction of travel
 
 
 @dataclass
-class TorqueConfig:  # M3 (placeholder values; feel is tuned by hand)
-    up_peak: float = 900.0
-    down_peak_ratio: float = 1.6  # tilt-down peak = up_peak * ratio
+class TorqueConfig:  # M3, made more forgiving in the M3.1 feel pass
+    up_peak: float = 850.0
+    down_peak_ratio: float = 1.35  # tilt-down peak = up_peak * ratio
     up_ramp_s: float = 0.18
-    down_ramp_s: float = 0.08
-    down_overshoot: float = 0.35  # extra fraction on key press, decays
-    overshoot_decay_s: float = 0.10
-    release_s: float = 0.06  # how fast either torque falls back to zero on key release
+    down_ramp_s: float = 0.10
+    down_overshoot: float = 0.20  # extra fraction on key press, decays
+    overshoot_decay_s: float = 0.12
+    release_s: float = 0.08  # how fast either torque falls back to zero on key release
     air_factor: float = 1.0  # torque scale when airborne
-    ground_factor: float = 0.15  # torque scale when any wheel touches
-    both_damping_per_step: float = 0.90  # omega multiplier per step, both keys
+    ground_factor: float = 0.05  # torque scale on the ground: keys barely matter there
+    air_blend_s: float = 0.08  # authority fades in over this time after leaving the ground
+    both_damping_per_step: float = 0.88  # omega multiplier per step, both keys
 
 
 @dataclass
@@ -92,22 +103,22 @@ class FuelConfig:  # M2 / M5
 @dataclass
 class TerrainConfig:  # M1
     chunk_length_m: float = 200.0
-    lookahead_chunks: int = 3  # chunks of collision geometry kept ahead of the car
+    lookahead_chunks: int = 2  # chunks of collision geometry kept ahead of the car
     chunks_behind: int = 1  # chunks kept behind the car
     segment_resolution_m: float = 0.5  # collision polyline resolution
 
     # Base hills: sum of smooth value-noise octaves (SDS 3.3).
     octaves: int = 4
-    base_amplitude_m: float = 6.5
-    base_wavelength_m: float = 260.0
+    base_amplitude_m: float = 4.5
+    base_wavelength_m: float = 150.0
     octave_amplitude_decay: float = 0.4
     octave_wavelength_decay: float = 0.5
 
     # Spawn zone and difficulty ramp.
-    spawn_flat_m: float = 40.0  # perfectly flat start
-    spawn_ramp_in_m: float = 600.0  # hills fade in over this distance
+    spawn_flat_m: float = 30.0  # perfectly flat start
+    spawn_ramp_in_m: float = 400.0  # hills fade in over this distance
     difficulty_ramp_per_km: float = 0.15
-    difficulty_cap: float = 2.5
+    difficulty_cap: float = 2.0
 
     # Solvability (SDS 3.3): checked by construction (base) and by rejection (features).
     max_drivable_slope_deg: float = 40.0  # steepest uphill allowed anywhere
@@ -118,15 +129,16 @@ class TerrainConfig:  # M1
     offset_limit_m: float = 45.0  # hard limit on cumulative level change
 
     feature_attempts: int = 4  # re-rolls before a rejected feature is dropped
-    feature_spacing_m: list[float] = field(default_factory=lambda: [15.0, 45.0])
+    feature_spacing_m: list[float] = field(default_factory=lambda: [8.0, 28.0])
     feature_weights: dict[str, float] = field(
         default_factory=lambda: {
             "ramp": 1.0,
-            "gap": 0.6,
-            "descent": 0.8,
-            "climb": 0.6,
-            "plateau": 0.5,
-            "rolling": 1.5,  # "rolling" = leave a stretch of plain hills
+            "gap": 0.5,
+            "descent": 0.7,
+            "climb": 0.5,
+            "plateau": 0.25,
+            "whoops": 1.4,  # a row of rolling bumps: frequent ups and downs
+            "rolling": 0.35,  # "rolling" = leave a stretch of plain hills
         }
     )
 
@@ -148,6 +160,9 @@ class TerrainConfig:  # M1
     climb_angle_deg: list[float] = field(default_factory=lambda: [10.0, 20.0])
     plateau_length_m: list[float] = field(default_factory=lambda: [30.0, 60.0])
     plateau_edge_m: float = 12.0
+    whoops_count: list[float] = field(default_factory=lambda: [3.0, 6.0])  # bumps in a row
+    whoops_wavelength_m: list[float] = field(default_factory=lambda: [22.0, 38.0])
+    whoops_amplitude_m: list[float] = field(default_factory=lambda: [1.0, 2.4])
 
 
 @dataclass
@@ -163,6 +178,7 @@ class TricksConfig:  # M4
     slope_match_min_descent_deg: float = 15.0
     slope_match_min_air_s: float = 0.5
     airborne_debounce_steps: int = 3
+    flip_reversal_deg: float = 30.0  # retreat that ends one rotation run and starts the next
     pts_flip: float = 100.0
     pts_alternate_per_reversal: float = 150.0
     pts_inverted_base: float = 80.0
@@ -170,6 +186,7 @@ class TricksConfig:  # M4
     pts_handsfree: float = 120.0
     pts_close_call: float = 90.0
     pts_double_flip: float = 350.0
+    pts_extra_flip: float = 200.0  # each flip beyond the second in one direction
     pts_slope_match: float = 150.0
     pts_gap_jump: float = 200.0
 
@@ -188,6 +205,10 @@ class LandingConfig:  # M4
     mult_c: float = 0.75
     mult_f: float = 0.5
     hard_impact_vy: float = 14.0  # m/s; above => F
+    s_max_impact_vy: float = 9.0  # m/s; S-rank needs a soft touchdown
+    f_clearance_m: float = 0.10  # hull closer than this to the ground on landing => F
+    settle_s: float = 0.25  # a landing only counts if no hull part hits within this time
+    min_grade_air_s: float = 0.4  # shorter hops with no tricks are not graded
 
 
 @dataclass

@@ -12,15 +12,17 @@ Controls:  Up/W = hood up   Down/S = hood down   both = stop the spin   (neither
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 from pathlib import Path
 
+from hillflip.sim.car import CarPose, lerp_pose
 from hillflip.sim.config import SimConfig
 from hillflip.sim.replay import Replay
 from hillflip.sim.state import Action, keys_to_action
 from hillflip.sim.world import World
 
-from .hud import Hud
+from .hud import Hud, Popups
 from .render import draw_car
 from .terrain_view import TerrainView, ViewOptions
 
@@ -34,6 +36,7 @@ class GameApp:
         self.config = config or SimConfig()
         self.view = TerrainView(pg)
         self.hud = Hud(pg)
+        self.popups = Popups(self.hud)
         self.view_opts = ViewOptions(mode="plain", legend=False, chunks=False, labels=False,
                                      hud=False)
         self.show_debug = False
@@ -41,6 +44,7 @@ class GameApp:
         self.replay_dir = replay_dir
         self.last_replay_path: Path | None = None
         self.up = self.down = False
+        self.interpolate = True  # blend two sim steps so the picture is smooth at any FPS
         self.new_run(seed)
 
     # ---- run lifecycle --------------------------------------------------- #
@@ -52,10 +56,14 @@ class GameApp:
         self._digest.update(self.world.state.to_bytes())
         self._acc = 0.0
         self._air_steps = 0
+        self.popups.reset()
         self.saved = False
         s = self.world.state
+        self.prev_pose = self.cur_pose = self.world.car.pose()
         self.cam_x, self.cam_y = s.x, s.y
         self.cam_scale = self.config.physics.px_per_m
+        self._speed_smooth = 0.0
+        self._above_smooth = 0.0
 
     def next_seed(self) -> None:
         self.new_run(self.seed + 1)
@@ -67,7 +75,10 @@ class GameApp:
     def advance(self, up: bool, down: bool, dt: float) -> None:
         """Feed wall-clock time and the key state; runs as many fixed steps as are due."""
         self.up, self.down = up, down
-        if self.paused or self.world.state.done:
+        if self.paused:
+            return
+        self.popups.update(dt)
+        if self.world.state.done:
             return
         step_dt = self.config.physics.dt
         self._acc += min(dt, MAX_FRAME_S)
@@ -75,7 +86,9 @@ class GameApp:
         while self._acc >= step_dt and not self.world.state.done:
             self._acc -= step_dt
             state = self.world.step(action)
+            self.prev_pose, self.cur_pose = self.cur_pose, self.world.car.pose()
             self.actions.append(int(action))
+            self.popups.feed(self.world.events)
             self._digest.update(state.to_bytes())
             grounded = state.front_contact or state.rear_contact
             self._air_steps = 0 if grounded else self._air_steps + 1
@@ -96,27 +109,62 @@ class GameApp:
         self.last_replay_path = path
 
     # ---- camera + drawing ------------------------------------------------ #
+    @property
+    def alpha(self) -> float:
+        """How far we are between the last two simulation steps (0..1)."""
+        if not self.interpolate or self.paused or self.world.state.done:
+            return 1.0
+        return max(0.0, min(self._acc / self.config.physics.dt, 1.0))
+
+    def render_pose(self) -> CarPose:
+        return lerp_pose(self.prev_pose, self.cur_pose, self.alpha)
+
     def update_camera(self, dt: float) -> None:
-        s = self.world.state
+        """Frame-rate independent, heavily smoothed camera driven by the *interpolated* car.
+
+        The camera never reacts to the chassis bobbing or to single-step speed changes: speed
+        and height-above-ground are low-pass filtered before they steer zoom and look-ahead.
+        """
         cfg = self.config
-        speed = (s.vx**2 + s.vy**2) ** 0.5
-        target_scale = cfg.physics.px_per_m * (1.0 - 0.40 * min(speed / cfg.fuel.v_max, 1.0))
-        # Zoom out while high above the ground so the landing stays in view.
-        above = max(0.0, s.y - float(self.world.terrain.height(s.x)) - 2.0)
-        target_scale *= max(0.5, 1.0 - 0.045 * above)
-        target_x = s.x + max(0.0, min(s.vx * 0.45, 14.0))  # look ahead
-        k = min(1.0, dt * 4.0)
-        self.cam_x += (target_x - self.cam_x) * min(1.0, dt * 6.0)
-        self.cam_y += (s.y - self.cam_y) * k
-        self.cam_scale += (target_scale - self.cam_scale) * min(1.0, dt * 2.0)
+        pose = self.render_pose()
+        x, y = pose.chassis_pos
+        s = self.world.state
+        speed = math.hypot(s.vx, s.vy)
+        ground = float(self.world.terrain.height(x))
+
+        def ease(rate: float) -> float:
+            return 1.0 - math.exp(-rate * max(dt, 0.0))
+
+        self._speed_smooth += (speed - self._speed_smooth) * ease(2.5)
+        self._above_smooth += (max(0.0, y - ground - 2.0) - self._above_smooth) * ease(2.0)
+        fast = min(self._speed_smooth / cfg.fuel.v_max, 1.0)
+        target_scale = cfg.physics.px_per_m * (1.0 - 0.40 * fast)
+        target_scale *= max(0.5, 1.0 - 0.045 * self._above_smooth)
+        look = min(self._speed_smooth * 0.45, 14.0)
+
+        self.cam_scale += (target_scale - self.cam_scale) * ease(2.0)
+        self.cam_x += (x + look - self.cam_x) * ease(7.0)
+        self.cam_y += (y - self.cam_y) * ease(3.0)
+
+    def snapped_camera(self) -> tuple[float, float]:
+        """Camera position on the pixel grid: terrain and car shift by whole pixels together."""
+        sc = self.cam_scale
+        return round(self.cam_x * sc) / sc, round(self.cam_y * sc) / sc
 
     def draw(self, surf) -> None:
-        self.view.render(surf, self.world.terrain, self.cam_x, self.cam_y, self.cam_scale,
-                         self.view_opts)
-        draw_car(self.pg, surf, self.world.car, self.cam_x, self.cam_y, self.cam_scale,
+        cx, cy = self.snapped_camera()
+        self.view.render(surf, self.world.terrain, cx, cy, self.cam_scale, self.view_opts)
+        draw_car(self.pg, surf, self.world.car, self.render_pose(), cx, cy, self.cam_scale,
                  self.world.death_zone)
         air_s = self._air_steps * self.config.physics.dt
-        self.hud.draw(surf, self.world, self.up, self.down, air_s)
+        note = ""
+        if self.world.state.done:
+            # The game-over overlay replaces the live popups; keep the one useful fact.
+            land = self.popups.landing
+            note = land.sub if land is not None and land.text == "CRASH" else ""
+        self.hud.draw(surf, self.world, self.up, self.down, air_s, note)
+        if not self.world.state.done:
+            self.popups.draw(surf)
         if self.show_debug:
             name = Action(keys_to_action(self.up, self.down)).name
             self.hud.draw_debug(surf, self.world, name, 1.0 / self.config.physics.dt)
@@ -135,14 +183,18 @@ def run(seed: int = 0, width: int = 1280, height: int = 720, replay_dir: str | N
 
     pygame.display.init()
     pygame.font.init()
-    screen = pygame.display.set_mode((width, height), pygame.RESIZABLE)
+    try:  # vsync keeps frame pacing even; fall back gracefully where unsupported
+        screen = pygame.display.set_mode((width, height), pygame.RESIZABLE | pygame.SCALED,
+                                         vsync=1)
+    except pygame.error:
+        screen = pygame.display.set_mode((width, height), pygame.RESIZABLE)
     pygame.display.set_caption("Hill Flip Racer")
     clock = pygame.time.Clock()
     app = GameApp(pygame, seed, replay_dir=replay_dir)
     frames = 0
     running = True
     while running:
-        dt = clock.tick(60) / 1000.0
+        dt = clock.tick(144) / 1000.0
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 running = False

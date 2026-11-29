@@ -11,7 +11,8 @@ The height at x is the sum of three layers, all C1-continuous:
      Per-chunk offsets are accumulated sequentially and biased back toward zero so
      the course never drifts away.
   3. **Features** placed per chunk, each a compact cubic-Hermite displacement
-     (ramp, gap, descent, climb) or a plateau (base hills blended to a flat level).
+     (ramp, gap, descent, climb), a plateau (base hills blended to a flat level) or a row of
+     whoops (smooth rolling bumps).
 
 Determinism: chunk ``i`` draws its features from ``default_rng([seed, i])``. A chunk
 therefore depends only on the seed and the chunks before it, never on query order
@@ -34,7 +35,7 @@ import pymunk
 from . import collision
 from .config import TerrainConfig
 
-FEATURE_KINDS = ("ramp", "gap", "descent", "climb", "plateau")
+FEATURE_KINDS = ("ramp", "gap", "descent", "climb", "plateau", "whoops")
 
 _M64 = (1 << 64) - 1
 _GOLDEN = 0x9E3779B97F4A7C15
@@ -227,7 +228,18 @@ class Terrain:
         for f in feats:
             if f.knots:
                 y = y + self._hermite(f, xs)
+            elif f.kind == "whoops":
+                y = y + self._whoops(f, xs)
         return y
+
+    @staticmethod
+    def _whoops(f: Feature, xs: np.ndarray) -> np.ndarray:
+        """``level`` = bump amplitude, ``edge`` = wavelength. Zero (with zero slope) at both
+        ends: the sine is windowed by a half-wavelength smootherstep on each side."""
+        u = xs - f.x0
+        half = f.edge / 2.0
+        env = _smoother(u / half) * (1.0 - _smoother((u - (f.length - half)) / half))
+        return f.level * np.sin(2.0 * np.pi * u / f.edge) * env
 
     # ---- chunks ---------------------------------------------------------- #
     def chunk_index(self, x: float) -> int:
@@ -289,6 +301,11 @@ class Terrain:
             sign = -1.0 if kind == "descent" else 1.0
             knots = ((0.0, 0.0, 0.0), (length, sign * h, 0.0))
             return Feature(kind, x0, length, knots, label=f"{kind} {h:.0f} m @ {ang:.0f} deg")
+        if kind == "whoops":
+            n = int(round(self._pick(rng, c.whoops_count, f)))
+            wl = self._pick(rng, c.whoops_wavelength_m, 1.0)
+            amp = self._pick(rng, c.whoops_amplitude_m, f)
+            return Feature("whoops", x0, n * wl, (), amp, wl, label=f"whoops {n} x {amp:.1f} m")
         if kind == "plateau":
             length = self._pick(rng, c.plateau_length_m, f)
             level = float(self._base(np.array([x0 + length / 2.0]))[0])
@@ -326,7 +343,7 @@ class Terrain:
         off_in = self._chunks[i - 1].offset_out if i > 0 else 0.0
         rng = np.random.default_rng([self.seed, i])
         d = float(self.difficulty(x0 + length / 2.0))
-        max_feats = 2 + (d > 1.8) + (d > 2.3)
+        max_feats = 3 + (d > 1.5) + (d > 1.9)
         s_lo, s_hi = c.feature_spacing_m
         end = x0 + length - _EDGE_MARGIN_M
 
@@ -346,7 +363,7 @@ class Terrain:
                     break
                 r -= w
             if kind == "rolling":
-                cursor += float(rng.uniform(30.0, 70.0))
+                cursor += float(rng.uniform(20.0, 50.0))
                 continue
             accepted = None
             for _attempt in range(c.feature_attempts):
@@ -363,7 +380,7 @@ class Terrain:
                 continue
             feats.append(accepted)
             off += accepted.net
-            cursor = accepted.x1 - x0 + float(rng.uniform(s_lo, s_hi)) / min(d, 1.8)
+            cursor = accepted.x1 - x0 + float(rng.uniform(s_lo, s_hi)) / min(d, 1.6)
 
         self._chunks[i] = Chunk(i, x0, x0 + length, off_in, off, tuple(feats), rejected)
         self._built_upto = i
@@ -411,40 +428,91 @@ class Terrain:
 # Collision geometry
 # --------------------------------------------------------------------------- #
 class TerrainCollider:
-    """Keeps static Pymunk segments for the chunks around the car."""
+    """Keeps static Pymunk segments for the chunks around the car.
+
+    Building a chunk means creating ~400 shapes, which takes ~15 ms. Doing that in one step
+    is a visible hitch, so chunks needed *soon* are built a slice at a time over several
+    steps (and old ones removed the same way). Chunks the car is on, or about to reach, are
+    always built immediately, so correctness never depends on the slicing.
+    """
 
     # Radius gives the thin segments some thickness. Do NOT use Segment.set_neighbors here:
     # it made bodies fall through the ground (found in M1 testing).
     RADIUS = 0.1
+    SEGMENTS_PER_UPDATE = 60
 
     def __init__(self, space: pymunk.Space, terrain: Terrain, friction: float = 1.0) -> None:
         self.space = space
         self.terrain = terrain
         self.friction = friction
         self._shapes: dict[int, list[pymunk.Segment]] = {}
+        self._building: tuple[int, list, list[pymunk.Segment]] | None = None  # (chunk, pts, done)
+        self._removing: list[pymunk.Segment] = []
 
     @property
     def active_chunks(self) -> tuple[int, ...]:
+        """Chunks whose collision geometry is completely built."""
         return tuple(sorted(self._shapes))
 
-    def update(self, x: float) -> None:
+    def update(self, x: float, force: bool = False) -> None:
         c = self.terrain.cfg
         ci = self.terrain.chunk_index(x)  # may be negative: flat ground left of the start
         wanted = set(range(ci - c.chunks_behind, ci + c.lookahead_chunks + 1))
-        for i in [i for i in self._shapes if i not in wanted]:
-            self.space.remove(*self._shapes.pop(i))
-        for i in sorted(wanted - set(self._shapes)):
-            self._add_chunk(i)
+        urgent = {ci - 1, ci, ci + 1} & wanted  # the car is on, or about to reach, these
 
-    def _add_chunk(self, i: int) -> None:
+        for i in [i for i in self._shapes if i not in wanted]:
+            self._removing.extend(self._shapes.pop(i))
+        if self._building is not None and self._building[0] not in wanted:
+            self._removing.extend(self._building[2])
+            self._building = None
+
+        budget = 1 << 30 if force else self.SEGMENTS_PER_UPDATE
+        budget = self._remove_slice(budget)
+        for i in sorted(wanted - set(self._shapes)):
+            if i in urgent or force:
+                self._finish(i)
+            elif budget > 0:
+                budget = self._build_slice(i, budget)
+                break
+
+    # ---- internals --------------------------------------------------------- #
+    def _points(self, i: int) -> list[tuple[float, float]]:
         xs, ys = self.terrain.chunk_samples(i)
         # Shift down by the segment radius so the collision *surface* equals h(x).
-        pts = [(float(x), float(y) - self.RADIUS) for x, y in zip(xs, ys, strict=True)]
+        return [(float(x), float(y) - self.RADIUS) for x, y in zip(xs, ys, strict=True)]
+
+    def _finish(self, i: int) -> None:
+        if self._building is not None and self._building[0] == i:
+            self._build_slice(i, 1 << 30)
+        else:
+            self._shapes[i] = self._make(self._points(i), 0, 1 << 30)
+            if self._building is not None and self._building[0] == i:
+                self._building = None
+
+    def _make(self, pts, start: int, count: int) -> list[pymunk.Segment]:
         shapes = []
-        for j in range(len(pts) - 1):
+        for j in range(start, min(start + count, len(pts) - 1)):
             seg = pymunk.Segment(self.space.static_body, pts[j], pts[j + 1], self.RADIUS)
             seg.friction = self.friction
             seg.collision_type = collision.TERRAIN
             shapes.append(seg)
         self.space.add(*shapes)
-        self._shapes[i] = shapes
+        return shapes
+
+    def _build_slice(self, i: int, budget: int) -> int:
+        if self._building is None or self._building[0] != i:
+            self._building = (i, self._points(i), [])
+        _, pts, done = self._building
+        take = min(budget, len(pts) - 1 - len(done))
+        done.extend(self._make(pts, len(done), take))
+        if len(done) >= len(pts) - 1:
+            self._shapes[i] = done
+            self._building = None
+        return budget - take
+
+    def _remove_slice(self, budget: int) -> int:
+        if not self._removing:
+            return budget
+        batch, self._removing = self._removing[:budget], self._removing[budget:]
+        self.space.remove(*batch)
+        return budget - len(batch)

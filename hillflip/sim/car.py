@@ -3,13 +3,16 @@
 Layout (chassis-local, +x forward, +y up):
 
     cabin/roof ┌─────┐
-    hood ┌─────┘     └─────┐ rear         three separate BODY shapes (fatal on terrain contact)
+    hood ┌─────┘     └─────┐ rear         three separate BODY shapes
          └─────────────────┘
             (o)       (o)                 two WHEEL circles on groove + damped-spring suspension
 
-Rules: touching terrain with a WHEEL shape is safe; touching it with any BODY shape is
-fatal (checked by the world). All car shapes share one collision group, so the car never
-collides with itself.
+Rules: touching terrain with a WHEEL shape is safe. Hull contact is fatal only if it is
+meaningful (long enough or hard enough, see CarConfig); a brief brush is survivable. All car
+shapes share one collision group, so the car never collides with itself.
+
+Wheel ground contact is measured by *distance* (with hysteresis), not by collision arbiters:
+arbiters flicker for a resting wheel, which made torque and jump detection twitchy.
 """
 
 from __future__ import annotations
@@ -22,15 +25,12 @@ import pymunk
 from . import collision
 from .config import CarConfig, SuspensionConfig
 
-BODY_BOTTOM_Y = -0.15  # underside of the hull, chassis-local
-GROOVE_TOP_Y = -0.10  # where each suspension groove starts, chassis-local
-
 
 @dataclass(frozen=True)
 class Contacts:
     front: bool
     rear: bool
-    fatal_zone: str | None  # "hood" | "roof" | "rear" if a BODY shape touches terrain
+    fatal_zone: str | None  # "hood" | "roof" | "rear" when a hull part made a fatal contact
 
     @property
     def grounded(self) -> bool:
@@ -49,7 +49,9 @@ class Car:
         self.cfg = car
         self.susp = susp
         self.space = space
-        flt = pymunk.ShapeFilter(group=collision.CAR_GROUP)
+        self._filter = pymunk.ShapeFilter(group=collision.CAR_GROUP)
+        self.hull_bottom_y = car.hull_bottom_y
+        self.groove_top_y = car.hull_bottom_y + car.groove_offset
 
         # ---- chassis ---------------------------------------------------- #
         length, height = car.chassis_length, car.chassis_height
@@ -57,7 +59,7 @@ class Car:
         self.chassis = pymunk.Body(car.chassis_mass, moment)
         self.zones: dict[pymunk.Shape, str] = {}
         x_front, x_rear = length / 2.0, -length / 2.0
-        hood_len, rear_len = 0.33 * length, 0.27 * length
+        hood_len, rear_len = 0.30 * length, 0.25 * length
         parts = {
             "hood": (x_front - hood_len, x_front, 0.50 * height),
             "roof": (x_rear + rear_len, x_front - hood_len, height),
@@ -65,12 +67,12 @@ class Car:
         }
         shapes = []
         for name, (x0, x1, h) in parts.items():
-            y0, y1 = BODY_BOTTOM_Y, BODY_BOTTOM_Y + h
+            y0, y1 = self.hull_bottom_y, self.hull_bottom_y + h
             verts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
             shape = pymunk.Poly(self.chassis, verts, radius=0.02)
             shape.friction = car.body_friction
             shape.collision_type = collision.BODY
-            shape.filter = flt
+            shape.filter = self._filter
             self.zones[shape] = name
             shapes.append(shape)
 
@@ -86,9 +88,9 @@ class Car:
             circle = pymunk.Circle(body, car.wheel_radius)
             circle.friction = car.wheel_friction
             circle.collision_type = collision.WHEEL
-            circle.filter = flt
-            top = (wx, GROOVE_TOP_Y)
-            bottom = (wx, GROOVE_TOP_Y - susp.travel)
+            circle.filter = self._filter
+            top = (wx, self.groove_top_y)
+            bottom = (wx, self.groove_top_y - susp.travel)
             constraints.append(pymunk.GrooveJoint(self.chassis, body, top, bottom, (0, 0)))
             constraints.append(
                 pymunk.DampedSpring(
@@ -98,12 +100,13 @@ class Car:
             self.wheels.append(body)
             self.wheel_shapes.append(circle)
         self.front, self.rear = self.wheels
+        self._touching = [False, False]
 
         # ---- place on the ground --------------------------------------- #
-        y = ground_y + car.start_clearance_m + car.wheel_radius - GROOVE_TOP_Y + rest
+        y = ground_y + car.start_clearance_m + car.wheel_radius - self.groove_top_y + rest
         self.chassis.position = (x, y)
         for body, wx in zip(self.wheels, wheel_xs, strict=True):
-            body.position = (x + wx, y + GROOVE_TOP_Y - rest)
+            body.position = (x + wx, y + self.groove_top_y - rest)
 
         space.add(self.chassis, *shapes, *self.wheels, *self.wheel_shapes, *constraints)
         self.bodies = [self.chassis, *self.wheels]
@@ -113,29 +116,56 @@ class Car:
     def speed(self) -> float:
         return math.hypot(*self.chassis.velocity)
 
-    def contacts(self) -> Contacts:
-        """Which wheels touch terrain, and whether any hull part does. Call after a step."""
-        wheels = []
+    def wheel_gaps(self) -> tuple[float, float]:
+        """Distance from each tire to the ground (front, rear); negative when pressed in."""
+        out = []
         for body in self.wheels:
-            hit: list[int] = []
+            q = self.space.point_query_nearest(body.position, 1.5, self._filter)
+            out.append(q.distance - self.cfg.wheel_radius if q is not None else math.inf)
+        return out[0], out[1]
 
-            def cb(arb, hit=hit):
-                if any(s.collision_type == collision.TERRAIN for s in arb.shapes):
-                    hit.append(1)
+    def update_wheel_contacts(self) -> tuple[bool, bool]:
+        """Touching = within ``wheel_touch_gap``; stays touching until ``wheel_leave_gap``."""
+        c = self.cfg
+        for i, gap in enumerate(self.wheel_gaps()):
+            limit = c.wheel_leave_gap if self._touching[i] else c.wheel_touch_gap
+            self._touching[i] = gap <= limit
+        return self._touching[0], self._touching[1]
 
-            body.each_arbiter(cb)
-            wheels.append(bool(hit))
-
+    def hull_contact(self) -> tuple[str | None, float]:
+        """(zone, impulse) of the hull touching terrain this substep; (None, 0) if clear."""
         zone: list[str] = []
+        impulse = [0.0]
 
-        def cb_body(arb):
+        def cb(arb):
             a, b = arb.shapes
             if a.collision_type == collision.TERRAIN or b.collision_type == collision.TERRAIN:
                 other = b if a.collision_type == collision.TERRAIN else a
                 zone.append(self.zones.get(other, "hull"))
+                impulse[0] = max(impulse[0], arb.total_impulse.length)
 
-        self.chassis.each_arbiter(cb_body)
-        return Contacts(wheels[0], wheels[1], zone[0] if zone else None)
+        self.chassis.each_arbiter(cb)
+        return (zone[0] if zone else None), impulse[0]
+
+    def hull_clearance(self, max_distance: float = 3.0) -> float:
+        """Closest distance from any hull corner to the terrain (wheels excluded).
+
+        Exact (perpendicular) distance via Pymunk point queries, filtered so the car's own
+        shapes are ignored. Returns ``inf`` when nothing is within ``max_distance``.
+        """
+        # Early out: one query from the chassis centre. Far from the ground, nothing is close.
+        reach = max_distance + 0.5 * math.hypot(self.cfg.chassis_length, self.cfg.chassis_height)
+        if self.space.point_query_nearest(self.chassis.position, reach, self._filter) is None:
+            return math.inf
+        best = math.inf
+        for shape in self.zones:
+            for v in shape.get_vertices():
+                q = self.space.point_query_nearest(
+                    self.chassis.local_to_world(v), max_distance, self._filter
+                )
+                if q is not None:
+                    best = min(best, q.distance - shape.radius)
+        return best
 
     def mass_center(self) -> tuple[float, float]:
         mt = sum(b.mass for b in self.bodies)
@@ -158,10 +188,8 @@ class Car:
         """Torque each *grounded* wheel toward ``v_target`` (m/s forward).
 
         A wheel that is off the ground gets no torque (it would spin up and cause a bounce
-        on landing). Returns the total reaction torque for the chassis.
-
+        on landing). Returns the reaction torque for the chassis.
         Forward driving is clockwise, i.e. negative angular velocity in this y-up world.
-        The motor reacts on the chassis, so the nose lifts under hard acceleration.
         """
         c = self.cfg
         reaction = 0.0
@@ -181,3 +209,39 @@ class Car:
             b.velocity = b.velocity * (1.0 - linear * dt)
             if angular:
                 b.angular_velocity *= 1.0 - angular * dt
+
+    # ---- poses for rendering (interpolated by the viewer) ------------------ #
+    def pose(self) -> CarPose:
+        ch = self.chassis
+        return CarPose(
+            (ch.position.x, ch.position.y), ch.angle,
+            tuple((w.position.x, w.position.y) for w in self.wheels),
+            tuple(w.angle for w in self.wheels),
+        )
+
+
+@dataclass(frozen=True)
+class CarPose:
+    """Everything needed to draw the car, so the viewer can blend two physics steps."""
+
+    chassis_pos: tuple[float, float]
+    chassis_angle: float
+    wheel_pos: tuple[tuple[float, float], tuple[float, float]]
+    wheel_angle: tuple[float, float]
+
+
+def lerp_pose(a: CarPose, b: CarPose, t: float) -> CarPose:
+    """Blend two poses (t=0 -> a, t=1 -> b); angles take the short way around."""
+
+    def lp(p, q):
+        return (p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t)
+
+    def la(x, y):
+        d = (y - x + math.pi) % (2.0 * math.pi) - math.pi
+        return x + d * t
+
+    return CarPose(
+        lp(a.chassis_pos, b.chassis_pos), la(a.chassis_angle, b.chassis_angle),
+        (lp(a.wheel_pos[0], b.wheel_pos[0]), lp(a.wheel_pos[1], b.wheel_pos[1])),
+        (la(a.wheel_angle[0], b.wheel_angle[0]), la(a.wheel_angle[1], b.wheel_angle[1])),
+    )

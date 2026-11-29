@@ -43,10 +43,12 @@ def test_down_is_stronger_faster_and_overshoots_on_press():
 
 
 def test_overshoot_fires_again_on_each_new_press():
-    t = [-x for x in torques([2] * 30 + [0] * 10 + [2] * 5)]
-    steady = t[29]
-    assert t[40] > steady * 0.4  # second press: ramp restarts
-    assert max(t[40:]) > steady * 1.0
+    cfg = TorqueConfig()
+    t = [-x for x in torques([2] * 30 + [0] * 10 + [2] * 6)]
+    steady = cfg.up_peak * cfg.down_peak_ratio
+    expected_first = (DT / cfg.down_ramp_s + cfg.down_overshoot) * steady
+    assert t[40] == pytest.approx(expected_first)  # ramp restarts, spike fires again
+    assert max(t[40:]) > steady * 1.05
 
 
 def test_release_decays_quickly_and_both_keys_apply_no_tilt():

@@ -31,6 +31,7 @@ FEATURE_COLORS: dict[str, tuple[int, int, int]] = {
     "descent": (70, 140, 250),
     "climb": (30, 205, 200),
     "plateau": (100, 205, 115),
+    "whoops": (190, 125, 255),
 }
 FEATURE_DESC: dict[str, str] = {
     "ramp": "launch ramp",
@@ -38,6 +39,7 @@ FEATURE_DESC: dict[str, str] = {
     "descent": "long descent",
     "climb": "long climb",
     "plateau": "plateau",
+    "whoops": "whoops (bumps)",
 }
 BASE_COLOR = (175, 185, 205)
 BG_COLOR = (17, 21, 33)

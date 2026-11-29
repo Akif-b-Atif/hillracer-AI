@@ -172,9 +172,9 @@ def test_collider_streams_chunks_around_the_car():
     space = pymunk.Space()
     t = Terrain(TerrainConfig(), 2)
     col = TerrainCollider(space, t)
-    col.update(0.0)
+    col.update(0.0, force=True)
     assert col.active_chunks == tuple(range(-t.cfg.chunks_behind, t.cfg.lookahead_chunks + 1))
-    col.update(1000.0)  # chunk 5
+    col.update(1000.0, force=True)  # chunk 5
     assert col.active_chunks == tuple(
         range(5 - t.cfg.chunks_behind, 5 + t.cfg.lookahead_chunks + 1)
     )
@@ -185,7 +185,7 @@ def test_collider_streams_chunks_around_the_car():
 def test_collision_polyline_matches_height_function():
     space = pymunk.Space()
     t = Terrain(TerrainConfig(), 6)
-    TerrainCollider(space, t).update(900.0)
+    TerrainCollider(space, t).update(900.0, force=True)
     for x in (780.3, 850.0, 1003.7):
         hit = space.point_query_nearest((x, t.height(x)), 0.5, pymunk.ShapeFilter())
         assert hit is not None and hit.distance < 0.15

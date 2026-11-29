@@ -20,6 +20,7 @@ include = ["hillflip*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = ["ignore:no fast renderer available"]
 
 [tool.ruff]
 line-length = 100

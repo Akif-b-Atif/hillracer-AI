@@ -39,7 +39,8 @@ def main() -> None:
         view = TerrainView(pygame)
         view.render(surf, world.terrain, s.x, s.y - 0.4, args.scale,
                     ViewOptions(legend=False, chunks=False, labels=False, hud=False))
-        draw_car(pygame, surf, world.car, s.x, s.y - 0.4, args.scale, world.death_zone)
+        draw_car(pygame, surf, world.car, world.car.pose(), s.x, s.y - 0.4, args.scale,
+                 world.death_zone)
         speed = (s.vx**2 + s.vy**2) ** 0.5
         status = "RUNNING" if s.end_reason == EndReason.RUNNING else (
             f"{s.end_reason.name} ({world.death_zone})" if world.death_zone else s.end_reason.name)

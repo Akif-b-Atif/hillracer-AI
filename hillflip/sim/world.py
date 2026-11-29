@@ -15,9 +15,12 @@ import numpy as np
 import pymunk
 
 from . import fuel as fuel_model
+from .airtime import AirTracker, StepInfo
 from .car import Car, Contacts
 from .config import SimConfig
 from .controls import TiltController
+from .events import JumpEnded
+from .scoring import JumpResult, ScoreBook
 from .state import Action, EndReason, SimState
 from .terrain import Terrain, TerrainCollider
 
@@ -44,12 +47,15 @@ class World:
         # Terrain depends only on the seed (counter-based per-chunk streams).
         self.terrain = Terrain(cfg.terrain, self.seed)
         self.collider = TerrainCollider(self.space, self.terrain)
-        self.collider.update(0.0)
+        self.collider.update(0.0, force=True)
 
         half = cfg.car.wheelbase / 2.0
         ground = float(np.max(self.terrain.height(np.array([-half, half]))))
         self.car = Car(self.space, cfg.car, cfg.suspension, 0.0, ground)
         self.tilt = TiltController(cfg.torque)
+        self.air = AirTracker(cfg, self.terrain)
+        self.score = ScoreBook()
+        self.events: list = []  # events from the latest step (HUD popups, analysis)
         self.chassis = self.car.chassis
 
         self.step_count = 0
@@ -58,6 +64,9 @@ class World:
         self.end_reason = EndReason.RUNNING
         self.death_zone: str | None = None  # which hull part touched terrain
         self._contacts = Contacts(False, False, None)
+        self._airness = 0.0  # 0 on the ground .. 1 fully airborne (tilt authority)
+        self._hull_time = 0.0
+        self._hull_peak = 0.0
         self._has_moved = False
         self._stall_s = 0.0
         self._state = self._snapshot()
@@ -79,20 +88,39 @@ class World:
         dt = cfg.physics.dt
         action = Action(action)
 
+        # Tilt authority fades in after leaving the ground (no torque cliff at takeoff).
+        t = cfg.torque
+        if self._contacts.grounded:
+            self._airness = max(0.0, self._airness - dt / 0.03)
+        else:
+            self._airness = min(1.0, self._airness + dt / max(t.air_blend_s, 1e-6))
+        scale = t.ground_factor + (t.air_factor - t.ground_factor) * self._airness
+        tilt_torque = self.tilt.update(action, dt) * scale
         v_target = fuel_model.target_speed(self.fuel, cfg.fuel)
-        reaction = self.car.drive(v_target, self._contacts.front, self._contacts.rear)
-        scale = cfg.torque.ground_factor if self._contacts.grounded else cfg.torque.air_factor
-        self.chassis.torque = reaction + self.tilt.update(action, dt) * scale
-        if action == Action.BOTH:
-            self.chassis.angular_velocity *= cfg.torque.both_damping_per_step
-        self.car.apply_drag(cfg.physics.air_drag, cfg.physics.angular_drag, dt)
 
+        self.car.apply_drag(cfg.physics.air_drag, cfg.physics.angular_drag, dt)
         self.collider.update(float(self.chassis.position.x))
-        self.space.step(dt)
+        sub = cfg.physics.substeps
+        h = dt / sub
+        damp = t.both_damping_per_step ** (1.0 / sub)
+        fatal: str | None = None
+        # Wheel contact is measured once per step (hysteresis keeps it stable); the motor
+        # only needs a stable "is this tire on the ground" answer.
+        front, rear = self.car.update_wheel_contacts()
+        for _ in range(sub):
+            reaction = self.car.drive(v_target, front, rear)
+            self.chassis.torque = reaction + tilt_torque
+            if action == Action.BOTH:
+                self.chassis.angular_velocity *= damp
+            self.space.step(h)
+            fatal = self._hull_check(h) or fatal
+            if fatal:
+                break
         self.step_count += 1
 
-        self._contacts = self.car.contacts()
+        self._contacts = Contacts(front, rear, fatal)
         speed = self.car.speed
+        self._update_jumps(int(action))
         self.distance = max(self.distance, float(self.chassis.position.x))
         self.fuel = max(0.0, self.fuel - fuel_model.burn_rate(speed, cfg.fuel) * dt)
 
@@ -100,7 +128,45 @@ class World:
         self._state = self._snapshot()
         return self._state
 
-    # ------------------------------------------------------------------ #
+    def _hull_check(self, h: float) -> str | None:
+        """Forgiving hull rule: a brush is survivable; sustained or hard contact is fatal."""
+        c = self.config.car
+        zone, impulse = self.car.hull_contact()
+        if zone is None:
+            self._hull_time = 0.0
+            self._hull_peak = 0.0
+            return None
+        self._hull_time += h
+        self._hull_peak = max(self._hull_peak, impulse)
+        if self._hull_time >= c.hull_grace_s or self._hull_peak >= c.hull_death_impulse:
+            return zone
+        return None
+
+    def _update_jumps(self, action: int) -> None:
+        b = self.chassis
+        clearance = self.car.hull_clearance() if self.air.needs_clearance else None
+        self.events = self.air.update(
+            StepInfo(
+                step=self.step_count,
+                front=self._contacts.front,
+                rear=self._contacts.rear,
+                fatal=self._contacts.fatal_zone is not None,
+                angle=float(b.angle),
+                x=float(b.position.x),
+                vy=float(b.velocity.y),
+                action=action,
+                clearance=clearance,
+            )
+        )
+        for ev in self.events:
+            if isinstance(ev, JumpEnded):
+                self._bank(ev.result)
+
+    def _bank(self, result: JumpResult) -> None:
+        self.score.record(result)
+        if result.banked:
+            self.fuel = min(self.config.fuel.capacity, self.fuel + result.fuel_gain)
+
     def _check_end(self, speed: float, dt: float) -> None:
         cfg = self.config
         if self._contacts.fatal_zone is not None:
@@ -138,4 +204,11 @@ class World:
             rear_contact=self._contacts.rear,
             tilt_up=self.tilt.up,
             tilt_down=self.tilt.down_effective,
+            air_time=self.air.air_time,
+            rot_acc=self.air.rot_acc,
+            inverted_s=self.air.inverted_s,
+            pending_points=self.air.pending_points,
+            total_style=self.score.total_style,
+            handsfree=self.air.handsfree,
+            jumps=self.score.jumps,
         )
