@@ -6,8 +6,9 @@ SHA-256, so any single-bit divergence anywhere in the run changes the digest.
 
 from __future__ import annotations
 
+import copy
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import numpy as np
 
@@ -17,14 +18,24 @@ from .world import World
 
 
 def rollout(
-    config: SimConfig, seed: int, actions: Iterable[int]
+    config: SimConfig, seed: int, actions: Iterable[int],
+    settings: Sequence[tuple[int, str, float]] = (),
 ) -> tuple[SimState, str, int]:
-    """Returns (final_state, running_digest_hex, steps_executed)."""
-    world = World(config, seed)
+    """Returns (final_state, running_digest_hex, steps_executed).
+
+    ``settings`` is the log of live tuning changes ``(step, path, value)`` that
+    ``World.apply_setting`` recorded; each is applied just before the step it was logged for.
+    """
+    world = World(copy.deepcopy(config), seed)  # the log mutates it: never the caller's
+    pending = sorted(settings, key=lambda s: s[0])
+    nxt = 0
     h = hashlib.sha256()
     h.update(world.state.to_bytes())
     n = 0
     for a in actions:
+        while nxt < len(pending) and pending[nxt][0] <= n:
+            world.apply_setting(pending[nxt][1], pending[nxt][2])
+            nxt += 1
         state = world.step(a)
         h.update(state.to_bytes())
         n += 1

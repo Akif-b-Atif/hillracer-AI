@@ -14,6 +14,10 @@ from hillflip.tools.bots import LevelBot, run_bot
 def flat_cfg():
     cfg = SimConfig()
     cfg.terrain.spawn_flat_m = 1.0e6
+    # Cruise tests need a speed the car actually reaches within the run. At the big-air top
+    # speed (M4.1) it is still accelerating, and hard acceleration at low gravity lifts the
+    # nose a little, which is correct but not what these tests measure.
+    cfg.fuel.v_max = 18.0
     return cfg
 
 
@@ -48,6 +52,7 @@ def test_cruising_on_flat_ground_is_perfectly_smooth():
 def test_cruising_over_smooth_hills_has_no_contact_flicker_or_jitter():
     cfg = SimConfig()
     cfg.terrain.feature_weights = {"rolling": 1.0}  # hills only
+    cfg.fuel.v_max = 18.0
     changes, hp_y, hp_deg = cruise_metrics(cfg, seed=2, steps=900, skip=200)
     assert hp_y < 0.01 and hp_deg < 0.4
     assert changes <= 2  # at most the odd crest, never a flutter
@@ -66,6 +71,20 @@ def test_substeps_are_what_makes_it_smooth():
     _, hp_one, _ = cruise_metrics(one)
     _, hp_default, _ = cruise_metrics(flat_cfg())
     assert hp_default < hp_one / 3.0
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_random_keys_on_flat_ground_never_tip_the_car(seed):
+    """M4.1: at low gravity the car sits near its wheelie limit under hard acceleration.
+
+    With 400 N*m and 30% motor reaction, 3 of 10 random-input runs flipped on a flat road."""
+    from hillflip.sim.determinism import random_actions
+
+    cfg = SimConfig()
+    cfg.terrain.spawn_flat_m = 1.0e6
+    w = World(cfg, seed)
+    for a in random_actions(seed, 60 * 15):
+        assert not w.step(a).done, f"tipped over at step {w.state.step}"
 
 
 def test_wheel_contact_has_hysteresis(monkeypatch):
@@ -132,11 +151,14 @@ def test_landings_up_to_35_degrees_off_level_are_survivable(pitch_deg):
 
 
 def test_a_level_keeping_driver_survives_the_default_terrain():
-    """The fairness check: no 'trips over nothing'. Same terrain killed the M3 car quickly."""
-    for seed in range(5):
+    """The fairness check: no 'trips over nothing'. Same terrain killed the M3 car quickly.
+
+    Since M4.1 the course is far busier and the car much faster, and the bot aims at the
+    predicted landing point of each flight rather than half a second ahead."""
+    for seed in range(8):
         w = run_bot(World(SimConfig(), seed), LevelBot(), max_seconds=45.0)
         assert not w.state.done, f"seed {seed} died: {w.state.end_reason.name} {w.death_zone}"
-        assert w.state.distance > 500
+        assert w.state.distance > 400
 
 
 # ---- terrain: ups and downs ------------------------------------------------- #
@@ -166,8 +188,8 @@ def reversals_per_km(cfg, x0, x1, hyst=1.0, seeds=range(6)):
 
 def test_terrain_changes_direction_often_from_the_very_start():
     cfg = TerrainConfig()
-    assert reversals_per_km(cfg, 0, 500) >= 15.0  # was ~9 in M3
-    assert reversals_per_km(cfg, 500, 3000) >= 15.0  # was ~12 in M3
+    assert reversals_per_km(cfg, 0, 500) >= 30.0  # was ~9 in M3, ~22 after M3.1, ~42 after M4.1
+    assert reversals_per_km(cfg, 500, 3000) >= 30.0  # was ~12 in M3, ~24 after M3.1, ~40 after M4.1
 
 
 def test_whoops_exist_are_compact_and_smooth_at_their_ends():

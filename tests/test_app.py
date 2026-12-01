@@ -18,7 +18,9 @@ DT = 1.0 / 60.0
 def app(tmp_path):
     pygame.display.init()
     pygame.font.init()
-    a = GameApp(pygame, seed=0, replay_dir=str(tmp_path))
+    cfg = SimConfig()
+    cfg.view.time_scale = 1.0  # these tests count steps against wall-clock time
+    a = GameApp(pygame, seed=0, config=cfg, replay_dir=str(tmp_path))
     yield a
     pygame.font.quit()
     pygame.display.quit()
@@ -220,11 +222,15 @@ def test_landing_summary_shows_the_grade_the_maths_and_the_fuel(app):
 
 
 def test_a_crash_shows_what_was_lost(app):
+    from hillflip.sim.config import ScoringConfig
+    from hillflip.sim.scoring import hang_points
+
     _, JumpEnded, _, _ = _events()
     app.popups.feed([JumpEnded(_result(banked=False, tricks=(("frontflip", 100.0),
                                                               ("handsfree", 120.0))))])
     land = app.popups.landing
-    assert land.text == "CRASH" and "220" in land.sub
+    lost = 220.0 + hang_points(2.0, ScoringConfig())  # tricks plus the hang time that was lost
+    assert land.text == "CRASH" and f"{lost:.0f}" in land.sub
 
 
 def test_popups_expire_and_toasts_are_capped(app):

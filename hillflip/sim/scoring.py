@@ -14,11 +14,12 @@ class JumpResult:
     tricks: tuple[Trick, ...]
     landing: Landing | None  # None when the jump ended in a crash
     airtime: float
-    base_points: float
+    base_points: float  # trick points plus hang-time points
     air_factor: float
     style: float
     fuel_gain: float
     banked: bool
+    hang_points: float = 0.0  # the hang-time part of ``base_points``
 
     @property
     def grade(self) -> str:
@@ -28,6 +29,11 @@ class JumpResult:
 def air_factor(airtime: float, cfg: ScoringConfig) -> float:
     """Diminishing returns on airtime: 1 + coeff * min(T, cap) ^ exponent."""
     return 1.0 + cfg.air_coeff * min(max(airtime, 0.0), cfg.air_cap_s) ** cfg.air_exponent
+
+
+def hang_points(airtime: float, cfg: ScoringConfig) -> float:
+    """Base style for time in the air, whatever was done there (M4.1)."""
+    return cfg.hang_pts_per_s * max(airtime, 0.0)
 
 
 def style_points(base_points: float, landing_multiplier: float, airtime: float,
@@ -42,17 +48,19 @@ def fuel_gain(style: float, cfg: ScoringConfig, cap_scale: float = 1.0) -> float
 
 def score_jump(tricks: list[Trick], landing: Landing, airtime: float,
                cfg: ScoringConfig) -> JumpResult:
-    base = sum(t.points for t in tricks)
+    hang = hang_points(airtime, cfg)
+    base = sum(t.points for t in tricks) + hang
     style = style_points(base, landing.multiplier, airtime, cfg)
     return JumpResult(tuple(tricks), landing, airtime, base, air_factor(airtime, cfg), style,
-                      fuel_gain(style, cfg), True)
+                      fuel_gain(style, cfg), True, hang)
 
 
 def crashed_jump(tricks: list[Trick], airtime: float, cfg: ScoringConfig) -> JumpResult:
     """A jump that ended in a crash banks nothing (SDS 5.2)."""
-    base = sum(t.points for t in tricks)
+    hang = hang_points(airtime, cfg)
+    base = sum(t.points for t in tricks) + hang
     return JumpResult(tuple(tricks), None, airtime, base, air_factor(airtime, cfg), 0.0, 0.0,
-                      False)
+                      False, hang)
 
 
 @dataclass

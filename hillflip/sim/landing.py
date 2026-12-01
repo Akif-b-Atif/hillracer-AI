@@ -16,7 +16,7 @@ class Landing:
     multiplier: float
     angle_error_deg: float
     wheel_gap_s: float  # time between the first and second wheel touching (inf if never)
-    impact_vy: float  # downward speed at touchdown, m/s
+    impact_speed: float  # speed into the ground (normal to the slope) at touchdown, m/s
     min_clearance: float  # closest hull-to-ground distance during the landing, m
 
 
@@ -31,13 +31,16 @@ def upgrade(grade: str) -> str:
 
 
 def grade_landing(cfg: LandingConfig, angle_error_rad: float, wheel_gap_s: float,
-                  impact_vy: float, min_clearance: float) -> Landing:
-    """S: both wheels together, aligned with the slope, soft. F: barely survived."""
+                  impact_speed: float, min_clearance: float) -> Landing:
+    """S: both wheels together, aligned with the slope, soft. F: barely survived.
+
+    ``impact_speed`` is the velocity component into the ground, so a landing that follows the
+    slope is soft however far the car fell."""
     err = math.degrees(abs(angle_error_rad))
-    if impact_vy > cfg.hard_impact_vy or min_clearance < cfg.f_clearance_m:
+    if impact_speed > cfg.hard_impact_speed or min_clearance < cfg.f_clearance_m:
         grade = "F"
     elif (wheel_gap_s <= cfg.s_dt_s and err <= cfg.s_angle_deg
-          and impact_vy <= cfg.s_max_impact_vy):
+          and impact_speed <= cfg.s_max_impact_speed):
         grade = "S"
     elif wheel_gap_s <= cfg.a_dt_s and err <= cfg.a_angle_deg:
         grade = "A"
@@ -47,4 +50,4 @@ def grade_landing(cfg: LandingConfig, angle_error_rad: float, wheel_gap_s: float
         grade = "C"
     else:
         grade = "F"
-    return Landing(grade, multiplier_for(grade, cfg), err, wheel_gap_s, impact_vy, min_clearance)
+    return Landing(grade, multiplier_for(grade, cfg), err, wheel_gap_s, impact_speed, min_clearance)

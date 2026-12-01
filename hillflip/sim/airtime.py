@@ -18,7 +18,7 @@ from enum import Enum
 from .config import SimConfig
 from .events import JumpEnded, JumpStarted
 from .landing import grade_landing
-from .scoring import crashed_jump, score_jump
+from .scoring import crashed_jump, hang_points, score_jump
 from .tricks import TrickDetector, wrap_angle
 
 
@@ -39,6 +39,7 @@ class StepInfo:
     vy: float
     action: int
     clearance: float | None  # closest hull-to-ground distance (only supplied when needed)
+    vx: float = 0.0
 
 
 @dataclass
@@ -54,6 +55,7 @@ class _Landing:
     second_step: int | None
     td_angle: float
     td_vy: float
+    td_vx: float
     td_x: float
     min_clear: float
     bounce: int = 0
@@ -73,6 +75,7 @@ class AirTracker:
         self._cand_keys = False
         self._last_angle: float | None = None
         self._last_vy = 0.0
+        self._last_vx = 0.0
         self._ground_x = 0.0
         self._settle_steps = max(1, round(cfg.landing.settle_s / self.dt))
         self._debounce = cfg.tricks.airborne_debounce_steps
@@ -102,7 +105,8 @@ class AirTracker:
     def pending_points(self) -> float:
         if self.phase is Phase.GROUND or self._jump is None:
             return 0.0
-        return self.detector.pending_points(self._jump.air_steps * self.dt)
+        air = self._jump.air_steps * self.dt
+        return self.detector.pending_points(air) + hang_points(air, self.cfg.scoring)
 
     # ---- per-step update --------------------------------------------------- #
     def update(self, i: StepInfo) -> list:
@@ -121,6 +125,7 @@ class AirTracker:
             self._ground_x = i.x
         self._last_angle = i.angle
         self._last_vy = i.vy
+        self._last_vx = i.vx
         return events
 
     def _on_ground(self, i: StepInfo, grounded: bool, dtheta: float, events: list) -> None:
@@ -157,6 +162,7 @@ class AirTracker:
                 second_step=i.step if (i.front and i.rear) else None,
                 td_angle=self._last_angle if self._last_angle is not None else i.angle,
                 td_vy=self._last_vy,
+                td_vx=self._last_vx,
                 td_x=i.x,
                 min_clear=clear,
             )
@@ -198,7 +204,9 @@ class AirTracker:
         gap_s = math.inf if L.second_step is None else (L.second_step - L.first_step) * self.dt
         slope = float(self.terrain.slope(L.td_x))
         err = wrap_angle(L.td_angle - math.atan(slope))
-        landing = grade_landing(cfg.landing, err, gap_s, max(-L.td_vy, 0.0), L.min_clear)
+        # Speed into the ground: velocity component along the slope normal.
+        into = -(L.td_vy - slope * L.td_vx) / math.sqrt(1.0 + slope * slope)
+        landing = grade_landing(cfg.landing, err, gap_s, max(into, 0.0), L.min_clear)
         tricks = self.detector.finalize(
             airtime, self.terrain, cfg.terrain, j.takeoff_x, L.td_x, L.td_angle, slope
         )

@@ -9,6 +9,7 @@ from hillflip.sim.scoring import (
     air_factor,
     crashed_jump,
     fuel_gain,
+    hang_points,
     score_jump,
     style_points,
 )
@@ -19,6 +20,7 @@ S = ScoringConfig()
 
 
 def grade(angle_deg=0.0, gap=0.0, vy=5.0, clearance=0.4):
+    """``vy`` is the impact speed into the ground (m/s)."""
     return grade_landing(L, math.radians(angle_deg), gap, vy, clearance)
 
 
@@ -44,11 +46,11 @@ def test_grade_bands(kwargs, expected, mult):
 
 
 def test_S_needs_a_soft_touchdown():
-    assert grade(angle_deg=2, gap=0.0, vy=L.s_max_impact_vy + 1).grade == "A"
+    assert grade(angle_deg=2, gap=0.0, vy=L.s_max_impact_speed + 1).grade == "A"
 
 
 def test_hard_impact_or_scraping_the_hull_is_F_however_clean_the_angle():
-    assert grade(angle_deg=0, gap=0, vy=L.hard_impact_vy + 0.5).grade == "F"
+    assert grade(angle_deg=0, gap=0, vy=L.hard_impact_speed + 0.5).grade == "F"
     assert grade(angle_deg=0, gap=0, clearance=L.f_clearance_m - 0.02).grade == "F"
 
 
@@ -62,13 +64,30 @@ def test_upgrade_moves_one_tier_and_stops_at_S():
 
 
 # ---- style and fuel (SDS 6.2, 6.3) ---------------------------------------------- #
-def test_air_factor_has_diminishing_returns_and_a_cap():
+def test_air_factor_grows_with_airtime_up_to_a_cap():
     assert air_factor(0.0, S) == 1.0
     assert air_factor(2.0, S) == pytest.approx(1.0 + S.air_coeff * 2.0**S.air_exponent)
-    gain_1_to_2 = air_factor(2.0, S) - air_factor(1.0, S)
-    gain_4_to_5 = air_factor(5.0, S) - air_factor(4.0, S)
-    assert gain_4_to_5 < gain_1_to_2
+    assert air_factor(8.0, S) > air_factor(4.0, S) > air_factor(2.0, S)
     assert air_factor(S.air_cap_s, S) == air_factor(S.air_cap_s + 10.0, S)
+
+
+def test_with_exponent_above_one_long_flights_pay_disproportionately():
+    """M4.1: the high-speed loop. Doubling the airtime more than doubles the air bonus."""
+    assert S.air_exponent > 1.0
+    assert (air_factor(8.0, S) - 1.0) > 2.0 * (air_factor(4.0, S) - 1.0)
+
+
+def test_diminishing_returns_come_back_with_an_exponent_below_one():
+    soft = ScoringConfig(air_exponent=0.8)
+    late = air_factor(5.0, soft) - air_factor(4.0, soft)
+    early = air_factor(2.0, soft) - air_factor(1.0, soft)
+    assert late < early
+
+
+def test_hang_time_alone_is_worth_points():
+    assert hang_points(0.0, S) == 0.0
+    assert hang_points(10.0, S) == pytest.approx(10.0 * S.hang_pts_per_s)
+    assert hang_points(10.0, ScoringConfig(hang_pts_per_s=0.0)) == 0.0
 
 
 def test_style_is_tricks_times_landing_times_air():
@@ -87,15 +106,17 @@ def test_score_jump_assembles_the_whole_result():
     tricks = [Trick("frontflip", 100.0), Trick("handsfree", 120.0)]
     landing = grade(angle_deg=3, gap=0.0)
     r = score_jump(tricks, landing, 2.0, S)
-    assert r.banked and r.grade == "S" and r.base_points == 220.0
-    assert r.style == pytest.approx(220.0 * 2.0 * air_factor(2.0, S))
+    hang = hang_points(2.0, S)
+    assert r.banked and r.grade == "S" and r.hang_points == pytest.approx(hang)
+    assert r.base_points == pytest.approx(220.0 + hang)
+    assert r.style == pytest.approx((220.0 + hang) * 2.0 * air_factor(2.0, S))
     assert r.fuel_gain == pytest.approx(min(r.style * S.fuel_per_style, S.per_jump_fuel_cap))
 
 
 def test_a_crash_banks_nothing_but_remembers_what_was_lost():
     r = crashed_jump([Trick("frontflip", 100.0)], 1.5, S)
     assert not r.banked and r.style == 0.0 and r.fuel_gain == 0.0
-    assert r.grade == "CRASH" and r.base_points == 100.0
+    assert r.grade == "CRASH" and r.base_points == pytest.approx(100.0 + hang_points(1.5, S))
 
 
 def test_scorebook_tracks_run_totals():

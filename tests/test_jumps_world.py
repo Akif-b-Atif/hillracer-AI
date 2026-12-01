@@ -17,18 +17,25 @@ def flat_world():
     return World(cfg, 0)
 
 
-def launched(vy, vx=15.0):
-    """A car rolling on flat ground that leaves it with the given upward speed."""
+def launched(air_s, vx=15.0):
+    """A car rolling on flat ground that leaves it for about ``air_s`` seconds of air.
+
+    Expressed as hang time so the tests do not depend on the gravity setting (hang time is
+    2 * vy / g)."""
     w = flat_world()
     for _ in range(60):
         w.step(0)
+    vy = 0.5 * air_s * w.config.physics.gravity
     for b in w.car.bodies:
         b.velocity = (vx, vy)
     return w
 
 
-def dropped(height):
+def dropped(air_s=None, height=None):
+    """A car released ``height`` m up, or from the height that gives ``air_s`` seconds of fall."""
     w = flat_world()
+    if height is None:
+        height = 0.5 * w.config.physics.gravity * air_s**2
     for b in w.car.bodies:
         b.position = (b.position.x, b.position.y + height)
     return w
@@ -50,7 +57,7 @@ def play(w, bot=None, max_steps=600, until_result=True):
 
 # ---- tricks, grades and fuel -------------------------------------------------- #
 def test_a_front_flip_is_detected_graded_banked_and_turned_into_fuel():
-    w = launched(14.0)
+    w = launched(2.3)
     w.fuel = 40.0
     events, r = play(w, FlipBot(-1))
     assert isinstance(events[0], JumpStarted)
@@ -64,30 +71,31 @@ def test_a_front_flip_is_detected_graded_banked_and_turned_into_fuel():
 
 
 def test_a_back_flip_is_hood_up_rotation():
-    _, r = play(launched(14.0), FlipBot(+1))
+    _, r = play(launched(2.3), FlipBot(+1))
     assert r.banked and [t.name for t in r.tricks] == ["backflip"]
 
 
 def test_a_double_flip_pays_far_more_than_a_single_and_hits_the_per_jump_cap():
-    w = launched(10.0)
+    w = launched(5.0)
     events, r = play(w, FlipBot(-2))
     live = [e.name for e in events if isinstance(e, TrickPerformed)]
-    assert live == ["frontflip", "double_flip"]  # single flip first, then upgraded
-    assert r.banked and [t.name for t in r.tricks] == ["double_flip"]
-    _, single = play(launched(14.0), FlipBot(-1))
+    assert live[:2] == ["frontflip", "double_flip"]  # single flip first, then upgraded
+    names = [t.name for t in r.tricks]  # a long flight can add recovery tricks after it
+    assert r.banked and "double_flip" in names and "frontflip" not in names
+    _, single = play(launched(2.3), FlipBot(-1))
     assert r.style > 2.5 * single.style
     assert r.fuel_gain <= w.config.scoring.per_jump_fuel_cap + 1e-9
 
 
 def test_fuel_never_exceeds_the_tank():
-    w = launched(10.0)
+    w = launched(5.0)
     w.fuel = w.config.fuel.capacity
     play(w, FlipBot(-2))
     assert w.fuel <= w.config.fuel.capacity
 
 
 def test_a_hands_off_drop_earns_handsfree_and_its_landing_grade():
-    w = dropped(6.2)
+    w = dropped(1.02)
     w.fuel = 45.0
     events, r = play(w)
     assert any(isinstance(e, TrickPerformed) and e.name == "handsfree" for e in events)
@@ -97,7 +105,7 @@ def test_a_hands_off_drop_earns_handsfree_and_its_landing_grade():
 
 
 def test_touching_a_key_voids_pending_handsfree():
-    w = dropped(8.0)
+    w = dropped(1.15)
     cancelled = False
     result = None
     for i in range(300):
@@ -112,7 +120,7 @@ def test_touching_a_key_voids_pending_handsfree():
 
 
 def test_landing_on_the_roof_banks_nothing_even_after_a_trick():
-    w = dropped(2.0)
+    w = dropped(height=2.0)
     ch = w.chassis
     ch.angle = math.pi
     half = w.config.car.wheelbase / 2
@@ -129,7 +137,7 @@ def test_landing_on_the_roof_banks_nothing_even_after_a_trick():
 
 # ---- what the AI observes ---------------------------------------------------- #
 def test_state_exposes_jump_information_during_a_flip():
-    w = launched(14.0)
+    w = launched(2.3)
     bot = FlipBot(-1)
     seen_air = seen_pending = False
     for _ in range(400):
@@ -147,7 +155,7 @@ def test_state_exposes_jump_information_during_a_flip():
 
 
 def test_handsfree_flag_in_the_state_clears_on_the_first_key():
-    w = dropped(6.0)
+    w = dropped(1.0)
     for _ in range(20):
         w.step(0)
     assert w.state.handsfree and w.state.air_time > 0
@@ -157,7 +165,7 @@ def test_handsfree_flag_in_the_state_clears_on_the_first_key():
 
 # ---- hull clearance and determinism ------------------------------------------ #
 def test_hull_clearance_matches_the_geometry():
-    w = dropped(2.0)
+    w = dropped(height=2.0)
     for _ in range(3):
         w.step(0)
     # lowest hull edge, minus the corner radius
@@ -166,14 +174,14 @@ def test_hull_clearance_matches_the_geometry():
 
 
 def test_hull_clearance_ignores_the_wheels_and_bails_out_when_far_away():
-    w = dropped(30.0)
+    w = dropped(height=30.0)
     w.step(0)
     assert w.car.hull_clearance() == math.inf
 
 
 def test_the_same_inputs_give_identical_events_and_scores():
     def run():
-        w = launched(14.0)
+        w = launched(2.3)
         events, r = play(w, FlipBot(-1))
         log = [(type(e).__name__, getattr(e, "name", None), getattr(e, "points", None))
                for e in events]

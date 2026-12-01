@@ -26,8 +26,8 @@ class PhysicsConfig:
     substeps: int = 4  # physics sub-steps per step: smooth springs and stable contacts
     solver_iterations: int = 10  # fixed Pymunk solver iterations per substep
     collision_slop: float = 0.02  # allowed overlap (m); small keeps resting contact tight
-    gravity: float = 12.0  # m/s^2 (arcade-heavy)
-    air_drag: float = 0.02  # small linear drag
+    gravity: float = 2.5  # m/s^2. Hang time is 2*vy/g, so big air needs low gravity (M4.1)
+    air_drag: float = 0.01  # small linear drag; it also bleeds speed during long flights
     angular_drag: float = 0.0  # zero => angular momentum preserved in free-spin
     kill_plane_y: float = -120.0  # OUT_OF_BOUNDS below this (m)
     px_per_m: float = 56.0  # viewer scale only
@@ -40,7 +40,7 @@ class CarConfig:  # M2, retuned in the M3.1 feel pass
     chassis_mass: float = 120.0
     wheel_radius: float = 0.45
     wheel_mass: float = 15.0
-    wheel_friction: float = 1.5
+    wheel_friction: float = 3.0  # grip: traction is mu*m*g, and g is low now (M4.1)
     wheelbase: float = 2.0  # long wheelbase + short overhangs: the car can pitch a long way
     body_friction: float = 0.3  # low, so a scraping hull slides instead of tripping the car
     hull_bottom_y: float = -0.05  # underside of the hull, chassis-local (m)
@@ -53,10 +53,10 @@ class CarConfig:  # M2, retuned in the M3.1 feel pass
     hull_grace_s: float = 0.10
     hull_death_impulse: float = 220.0
     # Drive (SDS 4.4): per-wheel torque toward the fuel-derived target speed.
-    drive_max_torque: float = 320.0  # N*m per wheel
+    drive_max_torque: float = 300.0  # N*m per wheel (more only lifts the nose at low gravity)
     drive_gain: float = 8.0  # N*m per rad/s of wheel-speed error
     drive_brake_ratio: float = 0.5  # braking torque limit when over target speed
-    drive_reaction: float = 0.3  # share of motor reaction torque applied to the chassis
+    drive_reaction: float = 0.1  # share of motor reaction torque applied to the chassis
     start_clearance_m: float = 0.15  # initial gap between wheels and ground
 
 
@@ -89,8 +89,8 @@ class FuelConfig:  # M2 / M5
     base_burn: float = 0.8  # units/s
     burn_per_speed: float = 0.02  # units/s per m/s
     v_min: float = 6.0
-    v_max: float = 28.0
-    speed_exponent: float = 0.6
+    v_max: float = 42.0  # top speed: launch speed sets hang time, so this sets the big air
+    speed_exponent: float = 1.0  # linear: low fuel really is low speed (M4.1)
     stall_speed: float = 0.5
     stall_time_s: float = 2.0
     barrel_small: float = 25.0
@@ -130,15 +130,19 @@ class TerrainConfig:  # M1
 
     feature_attempts: int = 4  # re-rolls before a rejected feature is dropped
     feature_spacing_m: list[float] = field(default_factory=lambda: [8.0, 28.0])
+    # Playtest knobs (M4.1). All multipliers; 1.0 = the ranges below as written.
+    feature_density: float = 2.0  # features per chunk, and spacing / density: higher = busier
+    ramp_scale: float = 1.0  # scales ramp height (and so ramp length)
+    bump_scale: float = 1.0  # scales whoop amplitude
     feature_weights: dict[str, float] = field(
         default_factory=lambda: {
-            "ramp": 1.0,
+            "ramp": 1.8,  # launch ramps: the source of big air
             "gap": 0.5,
-            "descent": 0.7,
-            "climb": 0.5,
-            "plateau": 0.25,
-            "whoops": 1.4,  # a row of rolling bumps: frequent ups and downs
-            "rolling": 0.35,  # "rolling" = leave a stretch of plain hills
+            "descent": 0.5,
+            "climb": 0.35,
+            "plateau": 0.1,
+            "whoops": 1.6,  # a row of rolling bumps: frequent ups and downs
+            "rolling": 0.1,  # "rolling" = leave a stretch of plain hills
         }
     )
 
@@ -147,8 +151,8 @@ class TerrainConfig:  # M1
     gap_min_width_m: float = 8.0
 
     # Per-feature parameter ranges [min, max]. Difficulty biases picks toward the max.
-    ramp_height_m: list[float] = field(default_factory=lambda: [1.8, 3.6])
-    ramp_lip_angle_deg: list[float] = field(default_factory=lambda: [24.0, 35.0])
+    ramp_height_m: list[float] = field(default_factory=lambda: [2.0, 7.0])
+    ramp_lip_angle_deg: list[float] = field(default_factory=lambda: [26.0, 38.0])
     ramp_drop_angle_deg: list[float] = field(default_factory=lambda: [30.0, 45.0])
     gap_depth_m: list[float] = field(default_factory=lambda: [3.0, 6.0])
     gap_width_m: list[float] = field(default_factory=lambda: [8.0, 20.0])
@@ -160,9 +164,9 @@ class TerrainConfig:  # M1
     climb_angle_deg: list[float] = field(default_factory=lambda: [10.0, 20.0])
     plateau_length_m: list[float] = field(default_factory=lambda: [30.0, 60.0])
     plateau_edge_m: float = 12.0
-    whoops_count: list[float] = field(default_factory=lambda: [3.0, 6.0])  # bumps in a row
-    whoops_wavelength_m: list[float] = field(default_factory=lambda: [22.0, 38.0])
-    whoops_amplitude_m: list[float] = field(default_factory=lambda: [1.0, 2.4])
+    whoops_count: list[float] = field(default_factory=lambda: [3.0, 5.0])  # bumps in a row
+    whoops_wavelength_m: list[float] = field(default_factory=lambda: [20.0, 32.0])
+    whoops_amplitude_m: list[float] = field(default_factory=lambda: [1.0, 2.6])
 
 
 @dataclass
@@ -204,20 +208,23 @@ class LandingConfig:  # M4
     mult_b: float = 1.0
     mult_c: float = 0.75
     mult_f: float = 0.5
-    hard_impact_vy: float = 14.0  # m/s; above => F
-    s_max_impact_vy: float = 9.0  # m/s; S-rank needs a soft touchdown
+    # Impact is the speed *into the ground* (normal to the slope), so landing on a descent
+    # that matches the flight path is soft even after a very long fall (M4.1).
+    hard_impact_speed: float = 20.0  # m/s; above => F
+    s_max_impact_speed: float = 12.0  # m/s; S-rank needs a soft touchdown
     f_clearance_m: float = 0.10  # hull closer than this to the ground on landing => F
     settle_s: float = 0.25  # a landing only counts if no hull part hits within this time
     min_grade_air_s: float = 0.4  # shorter hops with no tricks are not graded
 
 
 @dataclass
-class ScoringConfig:  # M4
-    fuel_per_style: float = 0.04  # "K"
+class ScoringConfig:  # M4, big-air economy in M4.1
+    fuel_per_style: float = 0.012  # "K"
     per_jump_fuel_cap: float = 35.0
-    air_coeff: float = 0.4
-    air_exponent: float = 0.8
-    air_cap_s: float = 6.0
+    hang_pts_per_s: float = 32.0  # base style for every second in the air, tricks or not
+    air_coeff: float = 0.25
+    air_exponent: float = 1.2  # > 1: long flights pay disproportionately (the high-speed loop)
+    air_cap_s: float = 12.0
 
 
 @dataclass
@@ -228,6 +235,12 @@ class ComboConfig:  # M5
     efficiency_s: float = 5.0
     overdrive_cap_scale: float = 1.5
     cooldown_s: float = 2.0
+
+
+@dataclass
+class ViewConfig:  # M4.1: presentation only. Excluded from the config hash (never affects a run).
+    time_scale: float = 0.8  # playback speed of the human viewer; 1.0 = real time
+    min_zoom: float = 0.08  # the camera never zooms out below this share of the base scale
 
 
 @dataclass
@@ -242,6 +255,7 @@ class SimConfig:
     landing: LandingConfig = field(default_factory=LandingConfig)
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
     combos: ComboConfig = field(default_factory=ComboConfig)
+    view: ViewConfig = field(default_factory=ViewConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -261,8 +275,13 @@ class SimConfig:
         return cls.from_dict(yaml.safe_load(Path(path).read_text()))
 
     def hash(self) -> str:
-        """Stable short hash of every simulation parameter (stored in replays)."""
-        canon = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        """Stable short hash of every simulation parameter (stored in replays).
+
+        The ``view`` section is presentation only and is left out on purpose.
+        """
+        data = self.to_dict()
+        data.pop("view", None)
+        canon = json.dumps(data, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canon.encode()).hexdigest()[:16]
 
 

@@ -3,8 +3,8 @@ physics:
   substeps: 4
   solver_iterations: 10
   collision_slop: 0.02
-  gravity: 12.0
-  air_drag: 0.02
+  gravity: 2.5
+  air_drag: 0.01
   angular_drag: 0.0
   kill_plane_y: -120.0
   px_per_m: 56.0
@@ -14,7 +14,7 @@ car:
   chassis_mass: 120.0
   wheel_radius: 0.45
   wheel_mass: 15.0
-  wheel_friction: 1.5
+  wheel_friction: 3.0
   wheelbase: 2.0
   body_friction: 0.3
   hull_bottom_y: -0.05
@@ -23,10 +23,10 @@ car:
   wheel_leave_gap: 0.08
   hull_grace_s: 0.1
   hull_death_impulse: 220.0
-  drive_max_torque: 320.0
+  drive_max_torque: 300.0
   drive_gain: 8.0
   drive_brake_ratio: 0.5
-  drive_reaction: 0.3
+  drive_reaction: 0.1
   start_clearance_m: 0.15
 suspension:
   stiffness: 8000.0
@@ -50,8 +50,8 @@ fuel:
   base_burn: 0.8
   burn_per_speed: 0.02
   v_min: 6.0
-  v_max: 28.0
-  speed_exponent: 0.6
+  v_max: 42.0
+  speed_exponent: 1.0
   stall_speed: 0.5
   stall_time_s: 2.0
   barrel_small: 25.0
@@ -81,22 +81,25 @@ terrain:
   feature_spacing_m:
   - 8.0
   - 28.0
+  feature_density: 2.0
+  ramp_scale: 1.0
+  bump_scale: 1.0
   feature_weights:
-    ramp: 1.0
+    ramp: 1.8
     gap: 0.5
-    descent: 0.7
-    climb: 0.5
-    plateau: 0.25
-    whoops: 1.4
-    rolling: 0.35
+    descent: 0.5
+    climb: 0.35
+    plateau: 0.1
+    whoops: 1.6
+    rolling: 0.1
   gap_min_depth_m: 2.5
   gap_min_width_m: 8.0
   ramp_height_m:
-  - 1.8
-  - 3.6
+  - 2.0
+  - 7.0
   ramp_lip_angle_deg:
-  - 24.0
-  - 35.0
+  - 26.0
+  - 38.0
   ramp_drop_angle_deg:
   - 30.0
   - 45.0
@@ -130,13 +133,13 @@ terrain:
   plateau_edge_m: 12.0
   whoops_count:
   - 3.0
-  - 6.0
+  - 5.0
   whoops_wavelength_m:
-  - 22.0
-  - 38.0
+  - 20.0
+  - 32.0
   whoops_amplitude_m:
   - 1.0
-  - 2.4
+  - 2.6
 tricks:
   flip_threshold_deg: 330.0
   double_flip_threshold_deg: 690.0
@@ -172,17 +175,18 @@ landing:
   mult_b: 1.0
   mult_c: 0.75
   mult_f: 0.5
-  hard_impact_vy: 14.0
-  s_max_impact_vy: 9.0
+  hard_impact_speed: 20.0
+  s_max_impact_speed: 12.0
   f_clearance_m: 0.1
   settle_s: 0.25
   min_grade_air_s: 0.4
 scoring:
-  fuel_per_style: 0.04
+  fuel_per_style: 0.012
   per_jump_fuel_cap: 35.0
-  air_coeff: 0.4
-  air_exponent: 0.8
-  air_cap_s: 6.0
+  hang_pts_per_s: 32.0
+  air_coeff: 0.25
+  air_exponent: 1.2
+  air_cap_s: 12.0
 combos:
   momentum_impulse_mps: 3.0
   momentum_boost_s: 3.0
@@ -190,3 +194,6 @@ combos:
   efficiency_s: 5.0
   overdrive_cap_scale: 1.5
   cooldown_s: 2.0
+view:
+  time_scale: 0.8
+  min_zoom: 0.08

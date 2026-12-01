@@ -266,7 +266,7 @@ class Terrain:
         tan = math.tan
         rad = math.radians
         if kind == "ramp":
-            h = self._pick(rng, c.ramp_height_m, f)
+            h = self._pick(rng, c.ramp_height_m, f) * c.ramp_scale
             lip = tan(rad(self._pick(rng, c.ramp_lip_angle_deg, f)))
             drop = tan(rad(self._pick(rng, c.ramp_drop_angle_deg, f)))
             lr, lf = 2.0 * h / lip, h / drop
@@ -304,7 +304,7 @@ class Terrain:
         if kind == "whoops":
             n = int(round(self._pick(rng, c.whoops_count, f)))
             wl = self._pick(rng, c.whoops_wavelength_m, 1.0)
-            amp = self._pick(rng, c.whoops_amplitude_m, f)
+            amp = self._pick(rng, c.whoops_amplitude_m, f) * c.bump_scale
             return Feature("whoops", x0, n * wl, (), amp, wl, label=f"whoops {n} x {amp:.1f} m")
         if kind == "plateau":
             length = self._pick(rng, c.plateau_length_m, f)
@@ -343,15 +343,20 @@ class Terrain:
         off_in = self._chunks[i - 1].offset_out if i > 0 else 0.0
         rng = np.random.default_rng([self.seed, i])
         d = float(self.difficulty(x0 + length / 2.0))
-        max_feats = 3 + (d > 1.5) + (d > 1.9)
-        s_lo, s_hi = c.feature_spacing_m
+        dens = max(c.feature_density, 0.1)
+        max_feats = max(1, round((3 + (d > 1.5) + (d > 1.9)) * dens))
+        s_lo, s_hi = (v / dens for v in c.feature_spacing_m)
         end = x0 + length - _EDGE_MARGIN_M
 
         feats: list[Feature] = []
         rejected = 0
         off = off_in
-        cursor = max(float(rng.uniform(10.0, 50.0)), c.spawn_flat_m - x0)
-        for _ in range(max_feats):
+        cursor = max(float(rng.uniform(10.0, 50.0)) / dens, c.spawn_flat_m - x0)
+        # Failed placements (too long for the chunk, or too steep) only consume ``tries``,
+        # so busy settings are limited by space and not by bad rolls.
+        tries = 3 * max_feats
+        while len(feats) < max_feats and tries > 0:
+            tries -= 1
             if x0 + cursor >= end:
                 break
             weights = self._weights(off)
@@ -363,11 +368,11 @@ class Terrain:
                     break
                 r -= w
             if kind == "rolling":
-                cursor += float(rng.uniform(20.0, 50.0))
+                cursor += float(rng.uniform(20.0, 50.0)) / dens
                 continue
             accepted = None
             for _attempt in range(c.feature_attempts):
-                jitter = float(rng.uniform(0.0, 20.0))
+                jitter = float(rng.uniform(0.0, 20.0)) / dens
                 cand = self._gen_feature(rng, kind, x0 + cursor + jitter, d, off)
                 if cand is None or cand.x1 > end:
                     continue

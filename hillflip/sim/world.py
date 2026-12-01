@@ -23,6 +23,7 @@ from .events import JumpEnded
 from .scoring import JumpResult, ScoreBook
 from .state import Action, EndReason, SimState
 from .terrain import Terrain, TerrainCollider
+from .tuning import BY_PATH, LIVE, get_value, set_value
 
 
 class World:
@@ -56,6 +57,7 @@ class World:
         self.air = AirTracker(cfg, self.terrain)
         self.score = ScoreBook()
         self.events: list = []  # events from the latest step (HUD popups, analysis)
+        self.setting_log: list[tuple[int, str, float]] = []  # live changes, for replays
         self.chassis = self.car.chassis
 
         self.step_count = 0
@@ -80,6 +82,23 @@ class World:
     def contacts(self) -> Contacts:
         return self._contacts
 
+    def apply_setting(self, path: str, value: float) -> float:
+        """Change a *live* tuning setting between steps (M4.1) and return the value applied.
+
+        The change is clamped to the setting's range and logged with the step it takes effect
+        on, so ``rollout`` can reproduce it exactly: a run you tuned while playing replays bit
+        for bit. Only settings the simulation reads every step are accepted; terrain is built
+        once per run and is rejected here.
+        """
+        setting = BY_PATH.get(path)
+        if setting is None or setting.mode != LIVE:
+            raise ValueError(f"{path!r} cannot be changed during a run")
+        value = setting.clamp(value)
+        if get_value(self.config, path) != value:
+            set_value(self.config, path, value)
+            self.setting_log.append((self.step_count, path, value))
+        return value
+
     def step(self, action: int | Action = Action.NONE) -> SimState:
         """Advance exactly one fixed timestep. No-op once the run has ended."""
         if self.end_reason != EndReason.RUNNING:
@@ -98,6 +117,7 @@ class World:
         tilt_torque = self.tilt.update(action, dt) * scale
         v_target = fuel_model.target_speed(self.fuel, cfg.fuel)
 
+        self.space.gravity = (0.0, -cfg.physics.gravity)  # live-tunable (M4.1)
         self.car.apply_drag(cfg.physics.air_drag, cfg.physics.angular_drag, dt)
         self.collider.update(float(self.chassis.position.x))
         sub = cfg.physics.substeps
@@ -156,6 +176,7 @@ class World:
                 vy=float(b.velocity.y),
                 action=action,
                 clearance=clearance,
+                vx=float(b.velocity.x),
             )
         )
         for ev in self.events:

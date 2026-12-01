@@ -55,7 +55,8 @@ class Hud:
         surf.blit(img, rect)
 
     # ---- game HUD -------------------------------------------------------- #
-    def draw(self, surf, world, up: bool, down: bool, air_s: float, note: str = "") -> None:
+    def draw(self, surf, world, up: bool, down: bool, air_s: float, note: str = "",
+             time_scale: float = 1.0) -> None:
         pg = self.pg
         w, h = surf.get_size()
         s = world.state
@@ -83,6 +84,10 @@ class Hud:
         self._text(surf, f"{speed * 3.6:4.0f} km/h", (w - 202, 20), TEXT, self.font)
         air_txt = f"air {air_s:4.1f} s" if air_s > 0 else "on the ground"
         self._text(surf, air_txt, (w - 202, 46), WARN if air_s > 0 else DIM, self.small)
+
+        if abs(time_scale - 1.0) > 1e-9:
+            self._text(surf, f"time x{time_scale:.2f}", (w - 202, 76), DIM, self.small)
+        self._text(surf, "T tuning", (14, h - 26), DIM, self.small)
 
         # key indicators, bottom centre
         for i, (label, on) in enumerate((("UP  hood up", up), ("DOWN  hood down", down))):
@@ -178,6 +183,7 @@ class Popups:
 
     def reset(self) -> None:
         self.live: list[tuple[str, float, str]] = []  # (name, points, detail) this jump
+        self.hang = 0.0  # hang-time points so far this jump (set by the app each frame)
         self.toasts: list[_Popup] = []
         self.landing: _Popup | None = None
 
@@ -227,19 +233,20 @@ class Popups:
         pg, hud = self.hud.pg, self.hud
         w, h = surf.get_size()
         # running list for the jump in progress
-        if self.live:
+        if self.live or self.hang > 0:
             x0, y0 = 14, 84
-            pg.draw.rect(surf, PANEL, (x0, y0, 290, 30 + 22 * len(self.live) + 24),
-                         border_radius=8)
+            rows = [(TRICK_LABELS.get(n, n), p, TRICK_COLORS.get(n, TEXT)) for n, p, _ in self.live]
+            if self.hang > 0:  # the pay for hang time itself, growing as the seconds tick by
+                rows.insert(0, ("hang time", self.hang, (150, 190, 255)))
+            pg.draw.rect(surf, PANEL, (x0, y0, 290, 30 + 22 * len(rows) + 24), border_radius=8)
             hud._text(surf, "THIS JUMP", (x0 + 10, y0 + 8), DIM, hud.small)
             total = 0.0
-            for n, (name, pts, _detail) in enumerate(self.live):
+            for n, (label, pts, color) in enumerate(rows):
                 total += pts
-                label = TRICK_LABELS.get(name, name)
-                hud._text(surf, label, (x0 + 10, y0 + 30 + 22 * n), TRICK_COLORS.get(name, TEXT))
+                hud._text(surf, label, (x0 + 10, y0 + 30 + 22 * n), color)
                 hud._text(surf, f"+{pts:.0f}", (x0 + 238, y0 + 30 + 22 * n), TEXT, hud.small)
             hud._text(surf, f"{total:.0f} base pts (banked on landing)",
-                      (x0 + 10, y0 + 32 + 22 * len(self.live)), DIM, hud.small)
+                      (x0 + 10, y0 + 32 + 22 * len(rows)), DIM, hud.small)
         # toasts rise and fade near the centre
         for i, p in enumerate(reversed(self.toasts)):
             t = p.age / p.life

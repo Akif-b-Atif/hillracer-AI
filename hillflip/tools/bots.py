@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from hillflip.sim.state import Action
 from hillflip.sim.tricks import wrap_angle
 
@@ -17,17 +19,35 @@ BRAKE_K = 7.5  # rad/s of spin that the "both keys" brake removes per radian of 
 
 class LevelBot:
     def __init__(self, tol: float = 0.10, spin_tol: float = 0.4, lookahead_s: float = 0.5,
-                 brake_band: float = 0.35) -> None:
+                 brake_band: float = 0.35, max_flight_s: float = 30.0) -> None:
+        self.max_flight_s = max_flight_s
         self.tol = tol
         self.brake_band = brake_band  # wide enough that braking does not chatter with pushing
         self.spin_tol = spin_tol
         self.lookahead_s = lookahead_s
 
+    def _aim_x(self, world) -> float:
+        """Where to read the slope from: the predicted landing point of the current flight.
+
+        Flights now last many seconds, so a fixed half-second look-ahead aims at the wrong
+        ground. The landing is found by following the ballistic path (gravity and drag are
+        small) until it meets the terrain; it falls back to ``lookahead_s`` if it never does.
+        """
+        s = world.state
+        g = world.config.physics.gravity
+        t = np.arange(0.1, self.max_flight_s, 0.1)
+        xs = s.x + s.vx * t
+        ys = s.y + s.vy * t - 0.5 * g * t * t - 0.6  # wheels are about 0.6 m below the chassis
+        below = np.nonzero(ys <= world.terrain.height(xs))[0]
+        if below.size:
+            return float(xs[below[0]])
+        return s.x + self.lookahead_s * max(s.vx, 0.0)
+
     def act(self, world) -> int:
         s = world.state
         if s.front_contact or s.rear_contact:
             return Action.NONE
-        target = math.atan(world.terrain.slope(s.x + self.lookahead_s * max(s.vx, 0.0)))
+        target = math.atan(world.terrain.slope(self._aim_x(world)))
         err = wrap_angle(s.angle - target)  # positive: hood too high
         stop_err = err + s.omega / BRAKE_K  # where the car ends up if we brake now
         if abs(stop_err) <= self.brake_band and abs(s.omega) > self.spin_tol:
@@ -70,3 +90,27 @@ class FlipBot:
         if abs(stop) <= self.brake_band and abs(s.omega) > 0.4:
             return Action.BOTH
         return Action.DOWN if stop > 0 else Action.UP
+
+
+class AirBot:
+    """A driver who goes for a front flip whenever the jump looks long enough, and otherwise
+    just lands level. Hang time is predicted from the take-off velocity (``2*vy/g``), so it
+    uses only what a player can see. Used by the economy report to show what skilful play
+    earns compared with ``LevelBot``'s no-trick play."""
+
+    def __init__(self, min_air_s: float = 1.8) -> None:
+        self.min_air_s = min_air_s
+        self._level = LevelBot(tol=0.10)
+        self._flip: FlipBot | None = None
+        self._in_air = False
+
+    def act(self, world) -> int:
+        s = world.state
+        if s.front_contact or s.rear_contact:
+            self._in_air, self._flip = False, None
+            return Action.NONE
+        if not self._in_air:
+            self._in_air = True
+            predicted = 2.0 * max(s.vy, 0.0) / world.config.physics.gravity
+            self._flip = FlipBot(-1) if predicted >= self.min_air_s else None
+        return self._flip.act(world) if self._flip else self._level.act(world)

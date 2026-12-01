@@ -1,6 +1,6 @@
 # Hill Flip Racer: Software Design Specification
 
-**Version:** 1.6 · **Status:** Approved, M4 complete (including the M3.1 feel pass, see `PLAYTEST_NOTES.md`) · **Platform:** Python 3.11+ · **Physics:** Pymunk (Chipmunk2D) · **Viewer:** Pygame
+**Version:** 1.7 · **Status:** Approved, M4 complete (including the M3.1 feel pass and the M4.1 big-air pass, see `PLAYTEST_NOTES.md`) · **Platform:** Python 3.11+ · **Physics:** Pymunk (Chipmunk2D) · **Viewer:** Pygame
 
 ---
 
@@ -45,11 +45,12 @@ hillflip/
     airtime.py      # jump lifecycle: debounce, rotation accumulation, landing window
     tricks.py       # trick detectors (live events + touchdown judgments)
     landing.py      # landing grade evaluation
-    scoring.py      # style points, fuel conversion, run totals
+    scoring.py      # style points (tricks + hang time), fuel conversion, run totals
+    tuning.py       # playtest tuning registry: which settings are live, next-run or view-only (M4.1)
     events.py       # events emitted each step (never feed back into the sim)
     state.py        # Action enum, SimState snapshot (immutable per step)
     determinism.py  # rollout + running state digest (determinism harness)
-    replay.py       # (config hash, seed, actions) record / load / verify
+    replay.py       # (config hash, seed, actions, tuning log) record / load / verify
   env/
     gym_env.py      # Gymnasium environment (HillFlipEnv)
     observation.py  # observation vector builder
@@ -59,13 +60,15 @@ hillflip/
     app.py          # Pygame window, camera, input for the car game
     render.py       # car, particles, shared drawing helpers
     hud.py          # fuel gauge, score, trick popups, landing grade
+    tuning_panel.py # live tuning panel: sliders for the difficulty and playability settings (M4.1)
   tools/
     view_terrain.py      # terrain viewer CLI (interactive or --screenshot)
     play.py              # human play
     watch.py             # watch trained agent or replay
     train.py             # RL training script (later milestone)
     benchmark.py         # steps/sec measurement
-    bots.py              # LevelBot / FlipBot: scripted drivers for tests and fairness checks
+    bots.py              # LevelBot / FlipBot / AirBot: scripted drivers for tests and fairness checks
+    economy_report.py    # fuel <-> speed <-> airtime loop report at pinned fuel levels (M4.1)
     render_run.py        # render a no-input run to an image
     check_determinism.py # cross-run and cross-process determinism check (CI)
     dump_config.py       # regenerate configs/default.yaml
@@ -75,7 +78,7 @@ tests/
 ### 2.3 Determinism requirements
 - Fixed timestep: **dt = 1/60 s**, with a fixed number of solver iterations. No variable time steps in the sim.
 - All randomness is derived from the run seed. The `World` owns one seeded `numpy.random.Generator` (spawn jitter, barrels). Terrain does **not** touch it: base hills use a stateless integer hash of `(seed, octave, lattice index)` and features use counter-based per-chunk streams `default_rng([seed, chunk])`, so terrain is random-access and independent of query order. Nothing depends on wall-clock time.
-- A run is fully reproducible from `(config, seed, action sequence)`. Replays store exactly this.
+- A run is fully reproducible from `(config, seed, action sequence)`. Replays store exactly this, plus the **tuning log** (M4.1): any live setting changed during the run is recorded as `(step, setting, value)` and re-applied just before that step on replay, so a run tuned while playing still replays bit for bit. The config hash is the config the run *started* with, and `rollout` always works on a private copy of the config.
 - Rendering never mutates sim state. The viewer may run at any frame rate: it draws a blend of the last two simulation steps (`CarPose` interpolation), so uneven frame pacing never shows up as jitter. Events (`sim/events.py`) are outputs only and cannot affect the simulation.
 
 ---
@@ -89,7 +92,7 @@ Units are SI (metres, seconds, kilograms). The viewer scales 1 m = 56 px by defa
 | Part | Description |
 | --- | --- |
 | Chassis | One body, 2.4 m × 0.7 m, mass 120 kg. Three distinct collision shapes: **hood**, **roof** and **rear** |
-| Wheels | 2 circles, r = 0.45 m, mass 15 kg each, friction 1.5, wheelbase 2.0 m (overhangs only 0.2 m) |
+| Wheels | 2 circles, r = 0.45 m, mass 15 kg each, friction 3.0 (M4.1: grip is `mu·m·g` and `g` is now low), wheelbase 2.0 m (overhangs only 0.2 m) |
 | Suspension | Groove joint plus damped spring per wheel: stiffness 8000, damping 1100 (damping ratio about 0.7), 0.45 m travel, rest length 65% of travel. About 0.6 m of hull clearance at rest |
 | Drive | Per-wheel motor torque toward a target speed set by fuel, applied only to wheels that are touching the ground (see 4.4) |
 
@@ -104,7 +107,7 @@ Units are SI (metres, seconds, kilograms). The viewer scales 1 m = 56 px by defa
 Collision categories: `WHEEL`, `BODY` and `TERRAIN`. `WHEEL`-terrain contact is safe. `BODY`-terrain contact follows the forgiving rule above (see 7).
 
 ### 3.2 Gravity and air
-Gravity is about 12 m/s² (slightly arcade-heavy, tunable). There is small linear air drag, and angular drag is **zero** in free-spin so angular momentum is preserved.
+Gravity is **2.5 m/s²** (M4.1; it was 12). Hang time is `T = 2·v·sin(φ)/g` for launch speed `v` and launch angle `φ`, and the touchdown speed *into* a flat landing is `g·T/2`, so the target of 10 to 15 s of air at high speed needs a low `g`: at 12 m/s² a 10 s flight would need a 60 m/s vertical launch. Because `T` is proportional to `v`, hang time also tracks speed, which is what drives the fuel loop (4.4, 6.3). There is small linear air drag (1% of speed per second; it bleeds speed during long flights), and angular drag is **zero** in free-spin so angular momentum is preserved. Gravity is re-applied every step so it can be changed live (9.4).
 
 **Implementation note (found in M0):** Pymunk's `space.damping` also damps angular velocity, so it must not be used for air drag. `space.damping` is fixed at 1.0 and linear drag is applied manually to body velocity each step. A test asserts that free-spin angular velocity is conserved while airborne (total angular momentum of the car, wheels included).
 
@@ -115,18 +118,20 @@ The terrain is a 1D heightfield `h(x)`, simulated as a polyline of static `Segme
 
 1. **Base hills.** A sum of 4 octaves of smooth value noise (quintic-interpolated hash lattice). Defaults: 4.5 m amplitude and 150 m wavelength for the first octave, with each further octave at 0.4× amplitude and 0.5× wavelength. The hills fade in after a **flat 30 m spawn zone** (over 400 m) and grow with distance (difficulty ×1.0 rising 0.15 per km, capped at ×2.0). Terrain left of the start is flat.
 2. **Level offset.** Long descents and climbs permanently change the ground level. Offsets accumulate chunk by chunk, are biased back toward zero beyond ±25 m, and hard-limited to ±45 m, so the course cannot drift away or reach the kill plane.
-3. **Features.** Each 200 m chunk is populated from its own seeded stream with 3 to 5 non-overlapping features (more at high difficulty), spaced 8 to 28 m apart and kept 10 m clear of the chunk edges. Together with the whoops below this gives a rise or fall of at least 1 m about every 45 m (measured: 22 to 24 direction changes per km, up from about 10 before the feel pass).
+3. **Features.** Each 200 m chunk is populated from its own seeded stream with non-overlapping features, packed `feature_density` times as tightly as the base spacing (default 2.0: 4 to 14 m apart) and kept 10 m clear of the chunk edges. Failed placements (too long for the chunk, too steep) only use up a retry budget, so a busy setting is limited by space and not by bad rolls. Together with the whoops below this gives a rise or fall of at least 1 m about every 25 m (measured: about 40 direction changes per km, up from 22 to 24 after the feel pass and 10 before it) and a launch ramp about every 130 m (7.5 per km, up from 3.2).
+
+**Playtest knobs (M4.1).** `feature_density` (features per chunk and spacing), `ramp_scale` (ramp height and length) and `bump_scale` (whoop amplitude) are plain multipliers on the ranges below. They are *next-run* settings: terrain is built once per run, so they apply when the next run starts (9.4).
 
 **Feature types** (color in the debug viewer in brackets). Sizes are drawn from tunable ranges, biased toward the high end as difficulty rises.
 
 | Feature | Shape | Purpose |
 | --- | --- | --- |
-| **Launch ramp** (orange) | Convex rise of 1.8 to 3.6 m at a 24° to 35° lip angle, then a sharp rounded crest and drop | Airtime, flips |
+| **Launch ramp** (orange) | Convex rise of 2 to 7 m at a 26° to 38° lip angle, then a sharp rounded crest and drop (weight 1.8, the most common feature) | Airtime, flips. The lip angle sets `φ` in the hang-time formula (3.2) |
 | **Gap / valley** (red) | Steep entry wall (28° to 42°), flat floor 8 to 20 m wide, 3 to 6 m deep, climbable exit (16° to 24°) | Gap jump. Generated gaps always meet the SDS 5.2 minimums |
 | **Long descent** (blue) | Permanent 6 to 20 m drop at 16° to 30° | Slope match (needs a descent steeper than 15°) |
 | **Long climb** (teal) | Permanent 6 to 20 m rise at 10° to 20° | Momentum test, and the counterweight that keeps the level bounded |
 | **Plateau** (green) | Base hills blended smoothly to a flat shelf over 30 to 60 m | Rest stretch, safe landing |
-| **Whoops** (purple) | A row of 3 to 6 smooth sine bumps, 1.0 to 2.4 m high, 22 to 38 m apart, fading in and out | Frequent ups and downs, small jumps, handsfree chances |
+| **Whoops** (purple) | A row of 3 to 5 smooth sine bumps, 1.0 to 2.6 m high, 20 to 32 m apart, fading in and out | Frequent ups and downs, small jumps, handsfree chances. At speed every crest is a launch |
 | *Plain hills* (grey) | The base layer alone | Terrain between features |
 
 **Solvability.** The base hills have an analytic worst-case slope bound, `d_cap · Σ 3.75·a/w + envelope and difficulty terms`, which is checked against `max_drivable_slope_deg` (40°) at construction, so a config whose hills could produce an unclimbable wall fails to load. Features are then validated in context at 0.25 m resolution against the uphill limit (40°) and a separate downhill limit (60°, since a cliff-like drop is survivable). A failing feature is re-rolled up to 4 times, then dropped. Because the base layer alone is always within limits, a chunk can never end up unwinnable.
@@ -178,13 +183,25 @@ BOTH keys apply no tilt torque and damp the chassis spin by 0.88 per step. The r
 ### 4.4 Fuel → speed
 The drive target speed is a smooth, saturating function of fuel:
 
-`v_target = v_min + (v_max − v_min) × (fuel / 100)^0.6`
+`v_target = v_min + (v_max − v_min) × (fuel / 100)^1.0`
 
-Defaults: `v_min = 6 m/s`, `v_max = 28 m/s`. At fuel = 0 the motor cuts out and the car coasts. The run ends on **stall**: speed under 0.5 m/s for 2 s (or any death).
+Defaults: `v_min = 6 m/s`, `v_max = 42 m/s`, exponent 1.0 (linear; it was 0.6 until M4.1, which kept speed high on a nearly empty tank, the opposite of the intended low-fuel crawl). At fuel = 0 the motor cuts out and the car coasts. The run ends on **stall**: speed under 0.5 m/s for 2 s (or any death).
 
-**Implementation.** Each grounded wheel (distance-based contact, see 3.1) is torqued by a proportional controller, `τ = clamp(gain × (ω_target − ω), −320, +160) N·m` (gain 8; the +160 side is a braking limit at half of max torque, so the car can exceed `v_target` downhill but is never driven past it). A wheel that is off the ground receives no torque: driving a wheel in the air spins it up and causes a bounce on landing, and it would also break free-spin momentum conservation. 30% of the motor's reaction torque is applied to the chassis (the nose lifts a little under hard acceleration; the original 100% caused wheelies and pitch oscillation). On flat ground the car reaches about 7 m/s after 1 s, 15 m/s after 2 s and 22 m/s after 4 s with no wheel hop and under 0.1° of pitch jitter.
+**Implementation.** Each grounded wheel (distance-based contact, see 3.1) is torqued by a proportional controller, `τ = clamp(gain × (ω_target − ω), −300, +150) N·m` (gain 8; the +150 side is a braking limit at half of max torque, so the car can exceed `v_target` downhill but is never driven past it). A wheel that is off the ground receives no torque: driving a wheel in the air spins it up and causes a bounce on landing, and it would also break free-spin momentum conservation. 10% of the motor's reaction torque is applied to the chassis (the nose lifts a little under hard acceleration; the original 100% caused wheelies and pitch oscillation). **Wheelie limit (M4.1):** roughly, the car can only accelerate at about `g · (CoM distance to the rear axle) / (CoM height)` before the nose lifts, and at 2.5 m/s² that is below what the tires could grip. With 400 N·m and 30% reaction the front wheel lifted at high speed and random keys on the ground tipped the car over, so the defaults are 300 N·m and 10%. More torque does not make the car faster (the 30 m/s mark takes about 6 s either way); it only makes it wheelie. On flat ground the car now reaches about 4 m/s after 1 s, 10 m/s after 2 s, 21 m/s after 4 s and 30 m/s after 6 s.
 
-**Snowball mitigation:** speed is capped at `v_max` by the motor, burn rises with speed, and style fuel has diminishing returns and per-jump caps (see 6.3).
+**Snowball mitigation:** speed is capped at `v_max` by the motor, burn rises with speed (`0.8 + 0.02 × speed`, about 1.6/s at the top), and style fuel is capped per jump (see 6.3). Since M4.1 the air bonus *rewards* long flights on purpose (exponent above 1): that positive feedback at high speed is the intended loop, and the cap, the burn and the landing multiplier are what hold it in check.
+
+**Measured loop (M4.1, `tools/economy_report.py`, fuel pinned, 8 seeds × 60 s).** Speed and flight length both rise with fuel, and so does what a jump pays compared with what it costs:
+
+| Fuel | Mean speed | Hang time median / p90 / max | Net fuel/s, no-trick bot | Net fuel/s, flipping bot |
+| --- | --- | --- | --- | --- |
+| 10 | 27 km/h | 2.1 / 3.9 / 4.6 s | −0.19 | +0.09 |
+| 25 | 37 km/h | 2.6 / 5.8 / 8.2 s | +0.56 | +0.98 |
+| 50 | 52 km/h | 4.0 / 8.2 / 10.7 s | +1.02 | +1.52 |
+| 75 | 62 km/h | 5.4 / 10.0 / 11.8 s | +1.20 | +1.60 |
+| 100 | 67 km/h | 4.5 / 10.1 / 12.4 s | +1.11 | +1.52 |
+
+At the bottom a plain driver bleeds fuel and a tricking driver just about breaks even (survival: every jump must count); from a quarter of a tank up, flights are long enough to pay for themselves and the tank climbs. The car's *average* speed is well under `v_max` because it spends most of its time in the air with no motor and loses speed landing on rising ground; only the launch speed matters for the loop.
 
 ---
 
@@ -245,38 +262,39 @@ Slope match needs descents, gap jump needs valleys, and the double flip is only 
 ## 6. Landing, Scoring and Fuel Conversion
 
 ### 6.1 Landing grade
-Evaluated at first wheel contact, using the wheel contact time gap `Δt`, chassis-vs-slope angle error `Δθ`, and vertical impact speed `v_y`.
+Evaluated at first wheel contact, using the wheel contact time gap `Δt`, chassis-vs-slope angle error `Δθ`, and the **impact speed**: the component of the car's velocity *into the ground* (along the slope normal, M4.1; it was the vertical speed). After a 10 s fall the vertical speed is always large, but landing on a descent that follows the flight path is soft, so slope matching is what keeps a long flight gradeable.
 
 | Grade | Condition | Multiplier |
 | --- | --- | --- |
-| **S** | `Δt` ≤ 0.03 s and `Δθ` ≤ 8° and `v_y` ≤ moderate | **2.0×** |
+| **S** | `Δt` ≤ 0.03 s and `Δθ` ≤ 8° and impact ≤ moderate (12 m/s) | **2.0×** |
 | **A** | `Δt` ≤ 0.08 s and `Δθ` ≤ 15° | 1.5× |
 | **B** | `Δθ` ≤ 25° | 1.0× |
 | **C** | `Δθ` ≤ 35° | 0.75× |
-| **F** | Survived, but `Δθ` over 35°, or a fatal-zone clearance under 0.10 m, or a hard impact | **0.5×** |
+| **F** | Survived, but `Δθ` over 35°, or a fatal-zone clearance under 0.10 m, or a hard impact (over 20 m/s) | **0.5×** |
 
 The thresholds are tunable. If a fatal zone makes contact, the run ends (see 7).
 
 ### 6.2 Style score for a jump
 ```
-style = (Σ trick base points + combo bonuses) × landing_multiplier × air_factor
-air_factor = 1 + 0.4 × min(T, 6.0) ^ 0.8        # diminishing returns on airtime
+base  = Σ trick base points + combo bonuses + hang_pts_per_s × T      # hang time pays on its own (M4.1)
+style = base × landing_multiplier × air_factor
+air_factor = 1 + 0.25 × min(T, 12.0) ^ 1.2      # exponent > 1: long flights pay disproportionately
 ```
 
 ### 6.3 Fuel conversion
 ```
-fuel_gain = min(style × K, per_jump_cap)         # K = 0.04 (tunable), cap = 35 units
+fuel_gain = min(style × K, per_jump_cap)         # K = 0.012 (tunable; was 0.04), cap = 35 units
 fuel = min(fuel + fuel_gain, 100)
 ```
-The cap and the diminishing air factor prevent a single jump from refilling the tank and keep the economy balanced.
+`hang_pts_per_s = 32`, so a clean flight earns fuel even with no tricks, and the air factor grows faster than linearly with `T`. K fell from 0.04 to 0.012 because at the old rate a no-trick bot broke even or better at 10% fuel (+0.08 to +0.60 fuel/s net, measured with the new physics); the cap (35) still stops one jump from refilling the tank, and the landing multiplier is the big lever: a 10 s flight is worth 19 fuel with a B landing and the full 35 with an S.
 
 ### 6.4 Tracked totals
 Distance (the primary score), total style points, tricks landed, best landing grade, and longest airtime. The **final ranking metric is distance.**
 
 ### 6.5 Implementation (M4)
 
-- The grade is computed at the **end of the settle window**, from the touchdown geometry: wheel gap (time between the first and second tire touching), chassis angle versus the terrain slope, vertical impact speed, and the closest hull clearance during the landing. **F** applies when the impact is above 14 m/s or the hull came within 0.10 m of the ground; **S** additionally needs a soft touchdown (at most 9 m/s). A tire that never touches down inside the window costs the A and S grades.
-- `style = (base trick points) × landing multiplier × (1 + 0.4 × min(T, 6 s)^0.8)`, and `fuel gain = min(style × 0.04, 35)`, added to the tank (capped at capacity) when the landing is banked. Example from a test: a front flip with a grade A landing after 2.3 s of air is 100 × 1.5 × 1.77 = 266 style, about +10.6 fuel. A clean double flip is worth about +33.
+- The grade is computed at the **end of the settle window**, from the touchdown geometry: wheel gap (time between the first and second tire touching), chassis angle versus the terrain slope, vertical impact speed, and the closest hull clearance during the landing. **F** applies when the impact speed (into the slope) is above 20 m/s or the hull came within 0.10 m of the ground; **S** additionally needs a soft touchdown (at most 12 m/s). A tire that never touches down inside the window costs the A and S grades.
+- `style = (trick points + 32 × T) × landing multiplier × (1 + 0.25 × min(T, 12 s)^1.2)`, and `fuel gain = min(style × 0.012, 35)`, added to the tank (capped at capacity) when the landing is banked. Examples: a front flip with a grade A landing after 2.3 s of air is (100 + 74) × 1.5 × 1.68 = 437 style, +5.2 fuel. A 5 s flight with no tricks and a B landing is 436 style, +5.2 fuel; a 10 s flight is 1,588 style, +19.1 fuel with a B landing, and 3,176 style, capped at +35, with an S. A 12 s flight that lands F still pays +13.7. `JumpResult.hang_points` reports the hang-time share of the base points, and `SimState.pending_points` includes it while airborne.
 - A crash banks nothing, but the lost base points are shown ("CRASH, lost 220 pts") so the risk is visible. Run totals (`ScoreBook`): style banked, jumps, tricks landed, best grade, longest airtime, per-trick counts.
 - **Observation fields (for the AI).** `SimState` carries `air_time`, `rot_acc`, `inverted_s`, `pending_points`, `handsfree`, `total_style`, `jumps`, plus the tilt ramp levels and wheel contacts.
 
@@ -336,11 +354,13 @@ Recommended starting point: PPO via Stable-Baselines3 with vectorized environmen
 `python -m hillflip.tools.play --seed N` runs the game: a fixed 60 Hz simulation driven by an accumulator (frame gaps are clamped to 0.1 s), a smooth camera, and a clean terrain look (feature coloring can be toggled on with **F** for practice).
 
 - **Smooth rendering.** The car is drawn from a blend of the last two simulation steps, so uneven frame pacing never shows as jitter (measured side-to-side wobble under uneven frames fell from 27 px to 2.3 px). The camera is frame-rate independent, follows the interpolated car, low-passes the speed and height that drive look-ahead and zoom, zooms out with speed and with height above the ground, and snaps to the pixel grid so terrain and car move together. Vsync is requested where available.
-- **Controls:** Up/W hood up, Down/S hood down, both to stop the spin, neither to spin freely. **R** next seed, **Backspace** retry, **Tab** debug panel, **F** terrain feature overlay, **Space** pause, **Esc** quit.
-- **HUD:** distance, banked style with a pending counter, fuel gauge (green above 50%, amber above 25%, red below), speed in km/h, airtime counter, and key indicators. A game-over overlay shows the cause, which hull part hit, distance, time, style, jumps, best landing and longest air.
+- **Controls:** Up/W hood up, Down/S hood down, both to stop the spin, neither to spin freely. **R** next seed, **Backspace** retry, **Tab** debug panel, **F** terrain feature overlay, **T** live tuning panel (9.4), **Space** pause, **Esc** quit.
+- **Time scale (M4.1).** The simulation advances at `view.time_scale` (default 0.8) times real time, a little slow motion so long flights are easier to read. It only scales how fast wall-clock time feeds the fixed-step accumulator: the simulation, replays and the AI never see it, and the config hash ignores the `view` section. All times in the HUD and in this document are simulation seconds, so a 10 s hang lasts 12.5 s of wall clock at 0.8.
+- **Camera for big air (M4.1).** The camera zooms out quickly as the car climbs (and back in slowly) until the car and the ground below it both fit on screen, aims between the two once the car is more than about 8 m up, and goes as far out as `view.min_zoom` (8% of the base scale); a 59 m apex fits at about 9 px/m.
+- **HUD:** distance, banked style with a pending counter, fuel gauge (green above 50%, amber above 25%, red below), speed in km/h, airtime counter, the time scale when it is not 1, and key indicators. The "THIS JUMP" list leads with a **hang time** row (points growing each second) once a flight passes 1 s. A game-over overlay shows the cause, which hull part hit, distance, time, style, jumps, best landing and longest air.
 - **Live trick feedback (M4).** Tricks appear as they happen: a toast ("FRONT FLIP +100"), a "THIS JUMP" list with the running base points (a double flip replaces the single flip, a cancelled handsfree disappears), and on landing a large grade letter with the arithmetic and the fuel earned ("A: 100 x1.5 landing x1.77 air = 266 style, +10.6 FUEL"), or "CRASH" with the points lost.
 - **Debug panel (Tab):** tilt ramp bars (including overshoot), spin rate, angle, omega, wheel contacts, velocity, ground height and slope, difficulty, step count, air time, rotation this jump, inverted time and handsfree. It shows what the AI will later observe.
-- **Replays:** every run records its input and is saved on game over as `replays/seed<N>_<distance>m.json` (config hash, seed, actions, final state digest). A test verifies that a recorded session replays bit-for-bit.
+- **Replays:** every run records its input and is saved on game over as `replays/seed<N>_<distance>m.json` (config hash, seed, actions, tuning log, final state digest; format version 2, version 1 files still load). A test verifies that a recorded session, including one tuned while playing, replays bit-for-bit.
 - **Headless frames:** `--screenshot PATH` with `--steps` and `--script "down:22,both:10"` renders a frame after scripted input, for docs and visual checks.
 
 ### 9.3 Viewer requirements (original design)
@@ -354,9 +374,18 @@ Recommended starting point: PPO via Stable-Baselines3 with vectorized environmen
 
 ---
 
+### 9.4 Live tuning (M4.1)
+`T` opens a panel of 23 sliders over the settings that shape difficulty and playability (`sim/tuning.py` is the single table behind the panel and the simulation's own guard rails). Rows are colored by *when* they apply:
+
+- **Live** (white): gravity, air drag, top speed, crawl speed, the fuel-to-speed curve, motor torque, base burn, burn per speed, hang pay, air bonus curve and size, fuel per style, per-jump cap, hard-landing speed, crash impulse and grace, tilt strength. They take effect on the next simulation step. `World.apply_setting` clamps the value, applies it to the run's own config and logs `(step, setting, value)`, which is what keeps replays exact.
+- **Next run** (purple): terrain busyness, ramp size, bump size, hill height, difficulty ramp. Terrain is built chunk by chunk from the config, so changing it mid-run would rewrite the ground under the car. These show a `*` and wait for the next run (**Enter** restarts the same seed now). Unplayable terrain (hills too steep to climb) is refused with a message and the previous values are kept.
+- **View** (cyan): time scale. Never touches the simulation.
+
+Keys: **[ ]** select, **- =** change (Shift: 5 steps), **0** reset the row (Shift+0 all), **Enter** restart with pending terrain, **K** save. The mouse works too: click a row, click or drag its slider, wheel over a row. Each row's slider shows where the default is, and changed values are orange. **K** writes only the settings that differ from the defaults to `tuned.yaml` (and prints them), and `python -m hillflip.tools.play --config tuned.yaml` or `tools/economy_report.py --config tuned.yaml` loads them, so tuned values can be turned into new defaults. The viewer gives every run its own deep copy of the tuning config, so editing sliders never changes a run's starting config.
+
 ## 10. Configuration and Tunables
 
-All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`configs/default.yaml` is generated from the defaults and kept in sync by CI). Unknown keys are rejected so typos fail loudly. Key groups: car geometry and masses, suspension, torque model (peak, ramp, overshoot, damping), gravity and drag, fuel economy (capacity, burn, `v_min`, `v_max`, barrel sizes and spacing), terrain (octaves, amplitudes, feature weights, difficulty ramp), trick thresholds and points, landing thresholds, scoring (`K`, cap, air-factor coefficients), and combo effects. Every value cited in this document is a **default to be tuned in playtesting**, not a fixed rule.
+All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`configs/default.yaml` is generated from the defaults and kept in sync by CI). Unknown keys are rejected so typos fail loudly. Key groups: car geometry and masses, suspension, torque model (peak, ramp, overshoot, damping), gravity and drag, fuel economy (capacity, burn, `v_min`, `v_max`, barrel sizes and spacing), terrain (octaves, amplitudes, feature weights, difficulty ramp), trick thresholds and points, landing thresholds, scoring (`K`, cap, hang pay, air-factor coefficients), view (time scale, minimum zoom), and combo effects. The `view` section is presentation only and is excluded from the config hash. Every value cited in this document is a **default to be tuned in playtesting**, not a fixed rule.
 
 ---
 
@@ -370,10 +399,12 @@ All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`conf
 | Controls | Up ramps smoothly with no overshoot; down is stronger, faster and spikes on every press; release decays quickly; BOTH applies no tilt torque; tap response of down is more than 3× up; the controller is deterministic; ramp levels appear in the state; ground contact scales torque down; front flip is faster than back flip and BOTH stops the spin; handsfree air time leaves rotation untouched |
 | Game app | Fixed steps follow wall-clock time and huge gaps are clamped; keys become the recorded action; pause; game over saves a replay once and it verifies bit-for-bit; restart keys; HUD, debug panel and overlays draw; camera zooms out when high; the interactive loop runs headless |
 | Tricks | Each detector on synthetic paths: the 330° flip threshold in both directions, double and triple flips replacing singles, alternate flip (and the near-misses that must not count), wobbles under 30° not splitting a run, inverted hold timing and window, handsfree start, cancellation and BOTH-counts-as-a-key, close call as a near miss and not a touch, slope match and gap jump conditions |
-| Landing and scoring | Every grade band and multiplier, S needing a soft touchdown, hard impact or hull scrape forcing F, air-factor diminishing returns and cap, style formula, per-jump fuel cap, crash banking nothing, `ScoreBook` totals |
+| Landing and scoring | Every grade band and multiplier, S needing a soft touchdown, hard impact or hull scrape forcing F, air-factor growth and cap (convex above exponent 1, diminishing below it), hang points, style formula with hang time, per-jump fuel cap, crash banking nothing, `ScoreBook` totals |
 | Jump lifecycle | Debounce, rotation accumulation across ±π, settle window, crash in the air or in the window, bounce finalizing a landing, tiny hops ignored, wheels landing together vs apart, handsfree from debounce steps, live events before landing, clearance requested only when needed, slope-relative angle error |
-| Jumps in the real sim | A bot-driven front flip, back flip and double flip are detected, graded, banked and converted to fuel (cap and tank limits respected); handsfree drop and key cancellation; roof landing banks nothing; the state exposes the jump readouts; hull clearance matches geometry; identical inputs give identical events |
-| Feel (M3.1) | Zero wheel-contact flicker and sub-3 mm vertical jitter on flat ground and over hills; damping ratio in range; substeps are what smooth it; contact hysteresis; a brief hull brush survives, sustained or hard contact kills; landings up to 35° off level survive; a level-keeping bot survives the default terrain; terrain direction changes per km; whoops are compact, smooth at their ends and truly up-and-down |
+| Jumps in the real sim | A bot-driven front flip, back flip and double flip are detected, graded, banked and converted to fuel (cap and tank limits respected); handsfree drop and key cancellation; roof landing banks nothing; the state exposes the jump readouts; hull clearance matches geometry; identical inputs give identical events. Launches are specified as hang time, not vertical speed, so the tests do not depend on the gravity setting |
+| Big air and tuning (M4.1) | Every registry setting exists, is in range and on its step grid; snapping and clamping; live settings are logged and applied, terrain and view settings are refused by the world; gravity is live and lower gravity hangs longer; a run tuned mid-play replays bit-for-bit (and diverges without the log), verifying never mutates the caller's config, version 1 replays load; the view section is outside the hash; terrain knobs scale density, ramps and bumps and the default course is dense with ramps; landing impact is the speed into the slope (flat, matched descent, wall); trickless flights earn hang pay and long flights pay disproportionately more; **the loop**: speed and flight length rise with fuel, plain play loses fuel at 10% and gains at 75%, tricks lift the bottom, and flights reach 7 s at p90 and 9 s at the longest; the flipping bot flips only long jumps; the level bot aims at the predicted landing point |
+| Tuning panel and camera (M4.1) | Time scale scales stepping and is never logged; live settings reach the world, terrain waits for the next run, refused terrain falls back with a message; a tuned run saves a replay that verifies; `save_tuning` writes only changes and loads back; panel keys, limits, reset, slider clicks, scrolling on a short window, pending-state drawing; the hang row draws; the camera keeps car and ground on screen during a 60 m jump |
+| Feel (M3.1) | Zero wheel-contact flicker and sub-3 mm vertical jitter on flat ground and over hills; damping ratio in range; substeps are what smooth it; contact hysteresis; a brief hull brush survives, sustained or hard contact kills; landings up to 35° off level survive; a level-keeping bot survives the default terrain (8 seeds, 45 s); random keys on a flat road never tip the car; terrain direction changes per km (at least 30); whoops are compact, smooth at their ends and truly up-and-down |
 | Viewer smoothness | Interpolation cuts side-to-side wobble below 4 px under uneven frames (and the test proves the wobble exists without it); pose blending takes the short way around; popup state and the actual pixels (regression for a silently missing popup layer) |
 | Car | Settles on both wheels; accelerates toward the target speed and burns fuel; an empty tank cuts the motor; no wheel torque or motor reaction while airborne; wheel landings are safe; hull contact is fatal for several orientations and the end is sticky; kill plane; stall (and no stall before moving); contact flags in the state |
 | Fuel/economy | Target speed is monotonic and bounded; burn is zero at rest and matches the SDS figure at 20 m/s. A no-trick bot dies within the target window (70 to 100 s) once the economy is tuned (M5) |
@@ -392,6 +423,7 @@ All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`conf
 | M3 | Controls feel | Full torque model; playable build with HUD, debug panel and replays | Done |
 | M3.1 | Feel pass | Playtest feedback: smooth driving, sturdy forgiving car, smooth rendering, busier terrain, more forgiving controls | Done |
 | M4 | Airtime, tricks, landings | All 9 tricks, grades, scoring, fuel conversion, live HUD popups | Done |
+| M4.1 | Big-air pass | Playtest feedback: 10 to 15 s flights at speed, much bumpier terrain, hang-time pay and the fuel loop, slow motion, live tuning panel | Done |
 | M5 | Combos and barrels | Combo effects, barrel spawning, economy tuning | Next |
 | M6 | Gym env | Observation, rewards, headless benchmark, random-agent baseline | |
 | M7 | AI training | PPO baseline, curriculum, watch mode for the trained agent | |
@@ -408,9 +440,13 @@ All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`conf
 5. **Sparse learning signal.** Trick-based fuel gain may be hard for RL to discover, so the `distance+style` reward mode and the terrain curriculum are included as mitigations.
 6. **Hill wildness vs. guaranteed solvability.** Hill steepness is capped by the analytic slope bound, so wilder terrain comes from larger and longer hills, features and difficulty, not from steeper base noise. Tune amplitude and wavelength together, and expect `Terrain` to refuse configs that break the bound.
 7. **Seams between collision segments.** Chunk polylines are made of 0.5 m segments with a small radius. In M2 the car rolls over chunk seams on flat ground and hills without snagging, but keep watching for bumps once speeds and jumps increase.
-8. **Performance headroom.** With 4 physics substeps the sim runs at about 5,700 steps/s including terrain generation, only modestly above the 5,000 steps/s target. Per-step Python overhead (contact queries, jump tracking) dominates, not Pymunk. Trick detection is already included in that figure; the observation builder (M6) will add more. Likely mitigations: fewer queries per step, caching terrain lookahead, and running several environments in parallel.
+8. **Performance headroom.** With 4 physics substeps the sim runs at about 6,000 steps/s (5,700 before M4.1) including terrain generation, only modestly above the 5,000 steps/s target. Per-step Python overhead (contact queries, jump tracking) dominates, not Pymunk. Trick detection is already included in that figure; the observation builder (M6) will add more. Likely mitigations: fewer queries per step, caching terrain lookahead, and running several environments in parallel.
 9. **Forgiveness vs. challenge.** The forgiving hull rule and sturdy geometry make the car far harder to kill (a level-keeping bot now survives every tested seed for 90 s). If the game becomes too easy, tighten `hull_grace_s`, raise terrain difficulty, or let fuel pressure do the work (M5 economy tuning), rather than making the car fragile again.
-10. **Very hard landings still grade F.** Drops from about 8 m or more bottom out the suspension and bring the hull within 0.10 m of the ground, which grades F and triggers a close call. This is physically consistent but may need a softer rule if players find it unfair.
+10. **Very hard landings still grade F.** Drops from about 8 m or more (at the old gravity) bottom out the suspension and bring the hull within 0.10 m of the ground, which grades F and triggers a close call. Since M4.1 the grade uses the speed into the slope, so a landing that follows the flight path is soft, but a flat landing after a 10 s flight (about 12 m/s into the ground) is still marginal. Watch whether players find slope-matching a fair skill or an arbitrary one.
+11. **Gravity is far below "a little".** The 10 to 15 s hang target forces gravity to 2.5 m/s² (see 3.2); the car is floaty by design. If the floaty feel is wrong, the levers are speed and ramp angle rather than gravity, at the cost of harder touchdowns. All three are live sliders.
+12. **Average speed did not rise.** Hang time at full fuel is 4 to 5 times longer, but the average speed is 67 km/h against 74 before, because the car spends most of its time in the air with no motor and lands on rising ground. The loop works through launch speed, not average speed. If a faster feel is wanted, options are a steeper fuel-to-speed curve, more ground time between ramps, or a light speed assist on landing.
+13. **Wheelie limit.** At 2.5 m/s² the car lifts its nose under acceleration well before the tires slip, so motor torque no longer buys speed (4.4). Any change to gravity, the wheelbase or the centre of mass moves this limit; `tests/test_feel.py` guards it (random keys on a flat road for 15 s must never tip the car).
+14. **Economy numbers are provisional.** M4.1 sets the shape of the loop (negative for plain play at 10% fuel, strongly positive at speed) with a scripted driver. Human skill and the M5 barrels and combos will move it; use `tools/economy_report.py` after any change.
 
 ---
 
@@ -425,3 +461,4 @@ All parameters live in `sim/config.py` as dataclasses, loadable from YAML (`conf
 | 1.4 | M3 complete. Full tilt torque model with measured feel numbers (4.2), playable game, HUD, debug panel and replay saving (9.2), tilt levels added to the state, default zoom raised to 56 px/m, expanded control and app tests (11) |
 | 1.5 | M3.1 feel pass from playtest feedback (see `PLAYTEST_NOTES.md`): 4 physics substeps, damping ratio 0.7, distance-based wheel contact with hysteresis, longer wheelbase with short overhangs and higher hull, forgiving hull rule, interpolated rendering and a calmer camera, whoops and busier terrain, more forgiving torque numbers, sliced collision-chunk building (3.1, 3.3, 4.2, 4.4, 7, 9.2) |
 | 1.6 | M4 complete. Airtime tracker with settle window, nine tricks with live events, landing grades, style-to-fuel conversion, run totals, live HUD popups, scripted bots for testing (5.5, 6.5, 9.2, 11) |
+| 1.7 | M4.1 big-air pass from playtest feedback (see `PLAYTEST_NOTES.md` round 2): gravity 2.5, top speed 42, linear fuel-to-speed, grip and motor retuned against the wheelie limit (3.1, 3.2, 4.4); far busier terrain with density, ramp and bump knobs and bigger ramps (3.3); landing impact measured into the slope (6.1, 6.5); hang-time pay, steeper air bonus and K 0.04 to 0.012 for the fuel loop (6.2, 6.3, 6.5); time scale, big-air camera and the live tuning panel with a replay-safe tuning log, replay format 2 (2.3, 9.2, 9.4); tuning registry, economy report, AirBot and landing-aware LevelBot (2.2, 11) |
